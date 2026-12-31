@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Build C++17 extension and install package
+        run: |
+          ./src/prismsearch/engine/build.sh
+          pip install --no-build-isolation --no-deps -e .
+      - name: Lint and format check
+        run: |
+          ruff check src tests
+          ruff format --check src tests
+      - name: Run C++17 unit tests
+        run: make test-cpp
+      - name: Run Python unit tests
+        run: pytest tests/unit

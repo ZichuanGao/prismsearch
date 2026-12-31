@@ -1,0 +1,77 @@
+# Single-GPU Training Guide
+
+This guide covers end-to-end LoRA-GRPO and self-evolution training on a single 24 GB–80 GB GPU (e.g., RTX 4090 or A100).
+
+## 1. Sync Repository and Install Dependencies
+
+```bash
+rsync -avz --exclude='data/raw' --exclude='*.so' --exclude='*.psidx' \
+  ./prismsearch/ <user>@<gpu-host>:~/prismsearch/
+
+cd ~/prismsearch
+pip install -r requirements-gpu.txt
+make install
+make check
+```
+
+If downloading Hugging Face weights from mainland China, set:
+
+```bash
+export HF_ENDPOINT=https://hf-mirror.com
+```
+
+## 2. Precompute Bilingual Dense Embeddings and Snapshot
+
+Encoding 155,002 passages with `intfloat/multilingual-e5-small` (384d, FP16, batch size 256) takes roughly 60 seconds on an RTX 4090 and consumes ~56.8 MB in quantized `uint8` form inside the C++ engine.
+
+```bash
+prismsearch embed-corpus \
+  --model intfloat/multilingual-e5-small \
+  --out-npy data/processed/corpus_emb_e5_small.npy \
+  --batch-size 256
+
+prismsearch build-index \
+  --config configs/env.yaml \
+  --embeddings-npy data/processed/corpus_emb_e5_small.npy
+```
+
+Update `engine.embeddings_npy` in your YAML config (or pass a copy of `configs/grpo_3act.yaml`) to point to `data/processed/corpus_emb_e5_small.npy`.
+
+## 3. Multi-Turn LoRA-GRPO (Baseline vs 3-Action)
+
+```bash
+# 2-action Search-R1 style baseline (lambda_ev = 0.0)
+prismsearch train-grpo --config configs/grpo_2act_baseline.yaml
+
+# 3-action PrismSearch (bm25/hybrid/filter + read + grounded citations)
+prismsearch train-grpo --config configs/grpo_3act.yaml
+```
+
+Training metrics are flushed step-by-step to `<output_dir>/train_metrics.jsonl` along with `<output_dir>/run_manifest.json`.
+
+## 4. Attribution-Driven Self-Evolution and Masked RFT
+
+```bash
+# Pass@8 stratification -> E1..E5 attribution -> self-unlock -> hint-stripped RFT -> active curriculum
+prismsearch evolve --config configs/self_evolution.yaml
+```
+
+Resume a second GRPO round on the exported active curriculum starting from `checkpoints/self_evolution/rft_lora`:
+
+```bash
+python3 -c '
+from prismsearch.config import GRPOTrainConfig, load_yaml_config
+from prismsearch.rlvr.grpo import run_grpo_training
+
+cfg = load_yaml_config(
+    "configs/grpo_3act.yaml",
+    GRPOTrainConfig,
+    overrides={
+        "init_lora": "checkpoints/self_evolution/rft_lora",
+        "train_qa": "checkpoints/self_evolution/active_curriculum.jsonl",
+        "output_dir": "checkpoints/grpo_round2",
+    },
+)
+run_grpo_training(cfg)
+'
+```

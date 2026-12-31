@@ -1,0 +1,154 @@
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "search_env.hpp"
+
+using namespace prismsearch;
+
+static void TestPostingCodecs() {
+  std::vector<uint8_t> enc_tmp;
+  size_t cnt_d = 0, cnt_s = 0, cnt_b = 0;
+
+  std::vector<uint32_t> ids_d = {3, 11, 27, 40, 102};
+  std::vector<uint8_t> tfs_d = {1, 2, 3, 1, 4};
+  CompressedPosting cp_d;
+  cp_d.EncodeFromSorted(ids_d, tfs_d, 2.5f, cnt_d, cnt_s, cnt_b, enc_tmp);
+  assert(cp_d.codec == CodecType::kDgap && cnt_d == 1);
+  std::vector<uint32_t> dec_d;
+  cp_d.ForEach([&](uint32_t d, uint8_t) { dec_d.push_back(d); });
+  assert(dec_d == ids_d && cp_d.Contains(27) && !cp_d.Contains(28));
+
+  std::vector<uint32_t> ids_s;
+  std::vector<uint8_t> tfs_s;
+  for (uint32_t i = 0; i < 300; ++i) {
+    ids_s.push_back(i * 50 + 7);
+    tfs_s.push_back(static_cast<uint8_t>((i % 10) + 1));
+  }
+  CompressedPosting cp_s;
+  cp_s.EncodeFromSorted(ids_s, tfs_s, 1.8f, cnt_d, cnt_s, cnt_b, enc_tmp);
+  assert(cp_s.codec == CodecType::kSimdBp128 && cnt_s == 1);
+  std::vector<uint32_t> dec_s;
+  cp_s.ForEach([&](uint32_t d, uint8_t) { dec_s.push_back(d); });
+  assert(dec_s == ids_s && cp_s.Contains(ids_s[150]) && cp_s.Contains(ids_s.back()) &&
+         !cp_s.Contains(ids_s[150] + 1));
+
+  std::vector<uint32_t> ids_b;
+  std::vector<uint8_t> tfs_b;
+  for (uint32_t i = 0; i < 200; ++i) {
+    ids_b.push_back(i * 2);
+    tfs_b.push_back(1);
+  }
+  CompressedPosting cp_b;
+  cp_b.EncodeFromSorted(ids_b, tfs_b, 0.9f, cnt_d, cnt_s, cnt_b, enc_tmp);
+  assert(cp_b.codec == CodecType::kBitmap && cnt_b == 1);
+  std::vector<uint32_t> dec_b;
+  cp_b.ForEach([&](uint32_t d, uint8_t) { dec_b.push_back(d); });
+  assert(dec_b == ids_b && cp_b.Contains(100) && !cp_b.Contains(101));
+
+  std::cout << "  ok | posting_codecs (dgap, simd_bp128, bitmap)\n";
+}
+
+static void TestUint8DotParity() {
+  constexpr size_t D = 384;
+  std::mt19937 rng(12345);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> q(D), d(D);
+  for (size_t i = 0; i < D; ++i) {
+    q[i] = dist(rng);
+    d[i] = dist(rng);
+  }
+  float qn = std::sqrt(DotFP32AVX2(q.data(), q.data(), D));
+  float dn = std::sqrt(DotFP32AVX2(d.data(), d.data(), D));
+  for (size_t i = 0; i < D; ++i) {
+    q[i] /= qn;
+    d[i] /= dn;
+  }
+  float exact = DotFP32AVX2(q.data(), d.data(), D);
+
+  std::vector<uint8_t> d_u8(D);
+  QuantizeFP32ToUint8(d.data(), d_u8.data(), D);
+  std::vector<float> q_scaled(D);
+  float q_bias = 0.0f;
+  for (size_t i = 0; i < D; ++i) {
+    q_scaled[i] = q[i] * (2.0f / 255.0f);
+    q_bias += q[i];
+  }
+  float approx = DotUint8AVX2(q_scaled.data(), q_bias, d_u8.data(), D);
+  float err = std::fabs(exact - approx);
+  assert(err < 0.03f);
+  std::cout << "  ok | avx2_uint8_dot (384d abs_err=" << err << ")\n";
+}
+
+static void TestUtf8SummarizerAndFilter() {
+  std::string zh = "人工智能大模型与搜索引擎架构深度融合实践";
+  std::string cut = SafeUtf8Prefix(zh, 10);
+  assert(cut.size() == 9 && cut == "人工智");
+
+  FilterSpec fs = ParseFilter("year>=2023; year<=2025; type=Tech");
+  assert(fs.active && fs.min_year == 2023 && fs.max_year == 2025 && fs.category == "tech");
+
+  ExtractiveSummarizer sum(1, 20);
+  std::string text =
+      "First introductory sentence about general history. "
+      "Second sentence states that Shirley Temple served as Chief of Protocol. "
+      "Third sentence discusses unrelated weather.";
+  std::string snippet = sum.Summarize(text, {"shirley", "temple", "protocol"}, {0.4f, 0.4f, 0.2f});
+  assert(snippet.find("Chief of Protocol") != std::string::npos);
+  std::cout << "  ok | utf8_summarizer_and_filter\n";
+}
+
+static void TestSnapshotRoundTripAndCrc() {
+  SearchEngine env1(128, 8);
+  env1.AddDocument("D1", "Shirley Temple", "Shirley Temple served as Chief of Protocol of the United States.", 1976, "person");
+  env1.AddDocument("D2", "Kiss and Tell", "Kiss and Tell is a 1945 comedy film starring Shirley Temple as Corliss Archer.", 1945, "film");
+  env1.AddDocument("ZH1", "2024世界人工智能大会", "2024年7月世界人工智能大会在上海世博中心举办，发布了上海宣言。", 2024, "event");
+  env1.BuildIndex(true);
+
+  const std::string snap = "/tmp/test_prismsearch_unit.psidx";
+  env1.SaveIndex(snap);
+
+  SearchEngine env2;
+  env2.LoadIndex(snap);
+  assert(env2.NumDocs() == env1.NumDocs());
+  assert(env2.GetStats().vocab_size == env1.GetStats().vocab_size);
+  assert(env2.GetStats().compressed_posting_bytes == env1.GetStats().compressed_posting_bytes);
+
+  auto r1 = env1.Search("Shirley Temple Chief of Protocol", "hybrid", "", 3);
+  auto r2 = env2.Search("Shirley Temple Chief of Protocol", "hybrid", "", 3);
+  assert(r1.hits.size() == r2.hits.size() && !r1.hits.empty());
+  for (size_t i = 0; i < r1.hits.size(); ++i) {
+    assert(r1.hits[i].doc_id == r2.hits[i].doc_id);
+    assert(std::fabs(r1.hits[i].score - r2.hits[i].score) < 1e-6f);
+  }
+
+  {
+    std::fstream fs(snap, std::ios::binary | std::ios::in | std::ios::out);
+    fs.seekp(20);
+    char bad = 0x5A;
+    fs.write(&bad, 1);
+  }
+  bool caught = false;
+  try {
+    SearchEngine env3;
+    env3.LoadIndex(snap);
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  std::remove(snap.c_str());
+  assert(caught);
+  std::cout << "  ok | binary_snapshot_crc32\n";
+}
+
+int main() {
+  TestPostingCodecs();
+  TestUint8DotParity();
+  TestUtf8SummarizerAndFilter();
+  TestSnapshotRoundTripAndCrc();
+  return 0;
+}

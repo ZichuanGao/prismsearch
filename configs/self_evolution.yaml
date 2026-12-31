@@ -1,0 +1,28 @@
+seed: 42
+model: Qwen/Qwen2.5-3B-Instruct
+base_lora: checkpoints/grpo_3act/checkpoint_epoch_0
+train_qa: data/processed/train_qa.jsonl
+output_dir: checkpoints/self_evolution
+max_samples: 1000
+group_size: 8
+unlock_attempts: 4
+max_turns: 4
+rft_epochs: 2
+rft_lr: 2.0e-5
+max_seq_len: 3072
+mastered_keep_ratio: 0.10
+engine:
+  corpus_path: data/processed/corpus.jsonl
+  snapshot_path: data/processed/corpus.psidx
+  embeddings_npy: ""
+  embed_model: intfloat/multilingual-e5-small
+  top_k: 5
+  summary_sents: 2
+  summary_words: 45
+  enable_summary: true
+reward:
+  lambda_ev: 0.30
+  lambda_cost: 0.20
+  free_turns: 3
+  obs_char_budget: 2400
+  jaccard_dup_thresh: 0.85

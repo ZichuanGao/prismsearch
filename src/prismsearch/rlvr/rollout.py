@@ -1,0 +1,245 @@
+"""Multi-turn rollout execution and OpenAI-compatible policy client."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from prismsearch.config import RewardConfig
+from prismsearch.env.client import SearchEnvClient
+from prismsearch.rlvr.protocol import (
+    OFFLINE_HINT_MARKER,
+    SYSTEM_PROMPT_2ACT_BASELINE,
+    SYSTEM_PROMPT_3ACT,
+    format_read_obs,
+    format_search_obs,
+    parse_agent_turn,
+    truncate_at_earliest_action_tag,
+)
+from prismsearch.rlvr.rewards import RewardBreakdown, compute_verifiable_reward
+
+
+@dataclass
+class RolloutRecord:
+    qid: str
+    question: str
+    gold_answer: str
+    gold_doc_ids: list[str]
+    pred_answer: str = ""
+    citations: list[str] = field(default_factory=list)
+    observed_doc_ids: list[str] = field(default_factory=list)
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    messages: list[dict[str, str]] = field(default_factory=list)
+    obs_total_chars: int = 0
+    format_valid: bool = True
+    reward: RewardBreakdown | None = None
+    explain: dict[str, Any] | None = None
+
+
+class OpenAICompatiblePolicy:
+    """OpenAI-compatible chat completions client for remote APIs or local vLLM."""
+
+    def __init__(
+        self,
+        model: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 512,
+        timeout_s: float = 60.0,
+    ) -> None:
+        self.model = model or os.environ.get("MODEL_NAME", "deepseek-chat")
+        self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
+        self.base_url = (base_url or os.environ.get("OPENAI_BASE_URL", "https://api.deepseek.com/v1")).rstrip(
+            "/"
+        )
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        if not self.api_key:
+            raise ValueError("OPENAI_API_KEY environment variable is required")
+        self._client = httpx.Client(
+            base_url=self.base_url,
+            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+            timeout=timeout_s,
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __call__(self, messages: list[dict[str, str]], turn_idx: int, qa_meta: dict[str, Any]) -> str:
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "stop": ["</search>", "</read>", "</answer>"],
+        }
+        resp = self._client.post("/chat/completions", json=payload)
+        resp.raise_for_status()
+        text = resp.json()["choices"][0]["message"]["content"]
+        for tag in ("search", "read", "answer"):
+            if f"<{tag}" in text and f"</{tag}>" not in text:
+                text += f"</{tag}>"
+        return truncate_at_earliest_action_tag(text)
+
+
+def finalize_rollout_record(
+    env_client: SearchEnvClient,
+    rec: RolloutRecord,
+    observed: set[str],
+    search_queries: list[str],
+    read_doc_ids: list[str],
+    top_k: int = 5,
+    two_action_baseline: bool = False,
+    reward_cfg: RewardConfig | None = None,
+) -> RolloutRecord:
+    """Compute composite reward and run offline trajectory attribution when EM < 1.0."""
+    rcfg = reward_cfg or RewardConfig()
+    rec.observed_doc_ids = sorted(observed)
+    rec.reward = compute_verifiable_reward(
+        pred_answer=rec.pred_answer,
+        gold_answer=rec.gold_answer,
+        cited_doc_ids=rec.citations,
+        observed_doc_ids=observed,
+        gold_doc_ids=rec.gold_doc_ids,
+        search_queries=search_queries,
+        read_doc_ids=read_doc_ids,
+        obs_total_chars=rec.obs_total_chars,
+        format_valid=rec.format_valid,
+        turns=len(rec.steps),
+        lambda_ev=0.0 if two_action_baseline else rcfg.lambda_ev,
+        lambda_cost=rcfg.lambda_cost,
+        free_turns=rcfg.free_turns,
+        obs_char_budget=rcfg.obs_char_budget,
+        jaccard_dup_thresh=rcfg.jaccard_dup_thresh,
+    )
+
+    if rec.reward.em < 1.0:
+        er = env_client.explain_trajectory(rec.steps, rec.gold_doc_ids, rec.gold_answer, top_k=top_k)
+        rec.explain = {
+            "root_cause": er.root_cause,
+            "diagnostic_hint": er.diagnostic_hint,
+            "doc_traces": er.doc_traces,
+        }
+    return rec
+
+
+def run_multi_turn_rollout(
+    env_client: SearchEnvClient,
+    qa_item: dict[str, Any],
+    policy_fn: Callable[[list[dict[str, str]], int, dict[str, Any]], str],
+    max_turns: int = 5,
+    top_k: int = 5,
+    summary_sents: int = 2,
+    summary_words: int = 45,
+    enable_summary: bool = True,
+    two_action_baseline: bool = False,
+    diagnostic_hint: str = "",
+    query_encoder: Callable[[str], list[float]] | None = None,
+    reward_cfg: RewardConfig | None = None,
+) -> RolloutRecord:
+    """Run one multi-turn trajectory against a SearchEnvClient."""
+    sys_prompt = SYSTEM_PROMPT_2ACT_BASELINE if two_action_baseline else SYSTEM_PROMPT_3ACT
+    user_msg = f"Question: {qa_item['question']}"
+    if diagnostic_hint:
+        user_msg += (
+            f"{OFFLINE_HINT_MARKER} {diagnostic_hint} "
+            "(Apply this search strategy naturally without mentioning any hint or diagnostic note in <think> or <answer>.)"
+        )
+
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_msg},
+    ]
+    rec = RolloutRecord(
+        qid=str(qa_item["id"]),
+        question=qa_item["question"],
+        gold_answer=qa_item["answer"],
+        gold_doc_ids=list(qa_item["gold_doc_ids"]),
+    )
+    observed: set[str] = set()
+    search_queries: list[str] = []
+    read_doc_ids: list[str] = []
+    finished = False
+
+    for turn in range(max_turns):
+        assistant_text = policy_fn(messages, turn, qa_item)
+        messages.append({"role": "assistant", "content": assistant_text})
+        act = parse_agent_turn(assistant_text)
+
+        if (not act.format_valid) or act.kind == "invalid" or (two_action_baseline and act.kind == "read"):
+            rec.format_valid = False
+            break
+
+        if act.kind == "answer":
+            rec.pred_answer = act.answer
+            rec.citations = act.citations
+            finished = True
+            break
+
+        if act.kind == "search":
+            mode = "bm25" if two_action_baseline else act.mode
+            flt = "" if two_action_baseline else act.filter_expr
+            search_queries.append(act.query)
+            qvec = query_encoder(act.query) if (query_encoder is not None and mode == "hybrid") else []
+            sr = env_client.search(
+                act.query, mode, flt, top_k, summary_sents, summary_words, enable_summary, qvec
+            )
+            obs_text = format_search_obs(sr)
+            rec.obs_total_chars += len(obs_text)
+            for h in sr.hits:
+                observed.add(h.doc_id)
+            rec.steps.append(
+                {
+                    "action": "search",
+                    "query": act.query,
+                    "mode": mode,
+                    "filter": flt,
+                    "doc_id": "",
+                    "latency_us": sr.latency_us,
+                    "route_used": sr.route_used,
+                    "returned_doc_ids": [h.doc_id for h in sr.hits],
+                    "returned_snippets": [h.snippet for h in sr.hits],
+                    "query_vec": qvec,
+                }
+            )
+            messages.append({"role": "user", "content": obs_text})
+
+        elif act.kind == "read":
+            read_doc_ids.append(act.doc_id)
+            rr = env_client.read_doc(act.doc_id, act.query, max_words=120)
+            obs_text = format_read_obs(rr)
+            rec.obs_total_chars += len(obs_text)
+            if rr.found:
+                observed.add(rr.doc_id)
+            rec.steps.append(
+                {
+                    "action": "read",
+                    "query": act.query,
+                    "mode": "read",
+                    "filter": "",
+                    "doc_id": act.doc_id,
+                    "latency_us": rr.latency_us,
+                    "returned_doc_ids": [rr.doc_id] if rr.found else [],
+                    "returned_snippets": [rr.content] if rr.found else [],
+                }
+            )
+            messages.append({"role": "user", "content": obs_text})
+
+    if not finished:
+        rec.format_valid = False
+    rec.messages = messages
+    return finalize_rollout_record(
+        env_client=env_client,
+        rec=rec,
+        observed=observed,
+        search_queries=search_queries,
+        read_doc_ids=read_doc_ids,
+        top_k=top_k,
+        two_action_baseline=two_action_baseline,
+        reward_cfg=reward_cfg,
+    )

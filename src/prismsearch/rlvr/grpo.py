@@ -1,0 +1,408 @@
+"""Single-GPU multi-turn LoRA-GRPO trainer with observation masking and Clip-Higher."""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from prismsearch.config import GRPOTrainConfig, RewardConfig, resolve_path
+from prismsearch.env.client import SearchEnvClient, build_env_client
+from prismsearch.rlvr.masking import build_masked_trajectory_tensors
+from prismsearch.rlvr.protocol import (
+    OFFLINE_HINT_MARKER,
+    SYSTEM_PROMPT_2ACT_BASELINE,
+    SYSTEM_PROMPT_3ACT,
+    format_read_obs,
+    format_search_obs,
+    parse_agent_turn,
+    truncate_at_earliest_action_tag,
+)
+from prismsearch.rlvr.rollout import RolloutRecord, finalize_rollout_record
+from prismsearch.utils.logging import get_logger
+from prismsearch.utils.repro import append_jsonl_atomic, seed_everything, write_run_manifest
+
+logger = get_logger(__name__)
+
+
+def run_batched_group_rollouts(
+    env_client: SearchEnvClient,
+    model: Any,
+    tokenizer: Any,
+    qa_items: list[dict[str, Any]],
+    max_turns: int = 4,
+    top_k: int = 5,
+    summary_sents: int = 2,
+    summary_words: int = 45,
+    enable_summary: bool = True,
+    temperature: float = 0.8,
+    max_new_tokens: int = 384,
+    two_action_baseline: bool = False,
+    diagnostic_hints: list[str] | None = None,
+    query_encoder: Any | None = None,
+    reward_cfg: RewardConfig | None = None,
+) -> list[RolloutRecord]:
+    """Run lockstep batched multi-turn generation paired with parallel batch_search."""
+    import torch
+
+    sys_prompt = SYSTEM_PROMPT_2ACT_BASELINE if two_action_baseline else SYSTEM_PROMPT_3ACT
+    batch_size = len(qa_items)
+    records: list[RolloutRecord] = []
+    observed_list: list[set[str]] = []
+    search_qs_list: list[list[str]] = []
+    read_ids_list: list[list[str]] = []
+    active_indices: list[int] = list(range(batch_size))
+    finished_flags: list[bool] = [False] * batch_size
+
+    for i, qa in enumerate(qa_items):
+        user_msg = f"Question: {qa['question']}"
+        hint = diagnostic_hints[i] if (diagnostic_hints and i < len(diagnostic_hints)) else ""
+        if hint:
+            user_msg += (
+                f"{OFFLINE_HINT_MARKER} {hint} "
+                "(Apply this search strategy naturally without mentioning any hint or diagnostic note in <think> or <answer>.)"
+            )
+        records.append(
+            RolloutRecord(
+                qid=str(qa["id"]),
+                question=qa["question"],
+                gold_answer=qa["answer"],
+                gold_doc_ids=list(qa["gold_doc_ids"]),
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_msg},
+                ],
+            )
+        )
+        observed_list.append(set())
+        search_qs_list.append([])
+        read_ids_list.append([])
+
+    orig_padding_side = tokenizer.padding_side
+    tokenizer.padding_side = "left"
+    model.eval()
+    if hasattr(model.config, "use_cache"):
+        model.config.use_cache = True
+    stop_tags = ["</search>", "</read>", "</answer>"]
+
+    try:
+        for _turn in range(max_turns):
+            if not active_indices:
+                break
+            prompts = [
+                tokenizer.apply_chat_template(records[i].messages, tokenize=False, add_generation_prompt=True)
+                for i in active_indices
+            ]
+            enc = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
+            prompt_len = enc["input_ids"].shape[1]
+
+            gen_kwargs: dict[str, Any] = {
+                **enc,
+                "max_new_tokens": max_new_tokens,
+                "do_sample": temperature > 0.0,
+                "pad_token_id": tokenizer.pad_token_id,
+                "stop_strings": stop_tags,
+                "tokenizer": tokenizer,
+            }
+            if temperature > 0.0:
+                gen_kwargs["temperature"] = temperature
+                gen_kwargs["top_p"] = 0.95
+
+            with torch.no_grad():
+                out = model.generate(**gen_kwargs)
+
+            pending_searches: list[tuple[int, str, str, str]] = []
+            pending_reads: list[tuple[int, str, str]] = []
+            next_active: list[int] = []
+
+            for b_pos, rec_idx in enumerate(active_indices):
+                gen_text = tokenizer.decode(out[b_pos][prompt_len:], skip_special_tokens=True)
+                gen_text = truncate_at_earliest_action_tag(gen_text)
+                records[rec_idx].messages.append({"role": "assistant", "content": gen_text})
+
+                act = parse_agent_turn(gen_text)
+                if (
+                    (not act.format_valid)
+                    or act.kind == "invalid"
+                    or (two_action_baseline and act.kind == "read")
+                ):
+                    records[rec_idx].format_valid = False
+                    continue
+
+                if act.kind == "answer":
+                    records[rec_idx].pred_answer = act.answer
+                    records[rec_idx].citations = act.citations
+                    finished_flags[rec_idx] = True
+                    continue
+
+                if act.kind == "search":
+                    mode = "bm25" if two_action_baseline else act.mode
+                    flt = "" if two_action_baseline else act.filter_expr
+                    search_qs_list[rec_idx].append(act.query)
+                    pending_searches.append((rec_idx, act.query, mode, flt))
+                    next_active.append(rec_idx)
+                elif act.kind == "read":
+                    read_ids_list[rec_idx].append(act.doc_id)
+                    pending_reads.append((rec_idx, act.doc_id, act.query))
+                    next_active.append(rec_idx)
+
+            if pending_searches:
+                q_list = [x[1] for x in pending_searches]
+                m_list = [x[2] for x in pending_searches]
+                f_list = [x[3] for x in pending_searches]
+                qvecs: list[list[float]] = [[] for _ in pending_searches]
+                if query_encoder is not None:
+                    hyb_idx = [k for k, m in enumerate(m_list) if m == "hybrid"]
+                    if hyb_idx:
+                        enc_vecs = query_encoder.encode_batch([q_list[k] for k in hyb_idx])
+                        for k, v in zip(hyb_idx, enc_vecs, strict=True):
+                            qvecs[k] = v
+
+                search_rsps = env_client.batch_search(
+                    q_list, m_list, f_list, top_k, summary_sents, summary_words, enable_summary, 0, qvecs
+                )
+                for k, (rec_idx, q, mode, flt) in enumerate(pending_searches):
+                    sr = search_rsps[k]
+                    obs_text = format_search_obs(sr)
+                    records[rec_idx].obs_total_chars += len(obs_text)
+                    for h in sr.hits:
+                        observed_list[rec_idx].add(h.doc_id)
+                    records[rec_idx].steps.append(
+                        {
+                            "action": "search",
+                            "query": q,
+                            "mode": mode,
+                            "filter": flt,
+                            "doc_id": "",
+                            "latency_us": sr.latency_us,
+                            "route_used": sr.route_used,
+                            "returned_doc_ids": [h.doc_id for h in sr.hits],
+                            "returned_snippets": [h.snippet for h in sr.hits],
+                            "query_vec": qvecs[k],
+                        }
+                    )
+                    records[rec_idx].messages.append({"role": "user", "content": obs_text})
+
+            for rec_idx, did, focus_q in pending_reads:
+                rr = env_client.read_doc(did, focus_q, max_words=120)
+                obs_text = format_read_obs(rr)
+                records[rec_idx].obs_total_chars += len(obs_text)
+                if rr.found:
+                    observed_list[rec_idx].add(rr.doc_id)
+                records[rec_idx].steps.append(
+                    {
+                        "action": "read",
+                        "query": focus_q,
+                        "mode": "read",
+                        "filter": "",
+                        "doc_id": did,
+                        "latency_us": rr.latency_us,
+                        "returned_doc_ids": [rr.doc_id] if rr.found else [],
+                        "returned_snippets": [rr.content] if rr.found else [],
+                    }
+                )
+                records[rec_idx].messages.append({"role": "user", "content": obs_text})
+
+            active_indices = next_active
+    finally:
+        tokenizer.padding_side = orig_padding_side
+
+    for i in range(batch_size):
+        if not finished_flags[i]:
+            records[i].format_valid = False
+        finalize_rollout_record(
+            env_client=env_client,
+            rec=records[i],
+            observed=observed_list[i],
+            search_queries=search_qs_list[i],
+            read_doc_ids=read_ids_list[i],
+            top_k=top_k,
+            two_action_baseline=two_action_baseline,
+            reward_cfg=reward_cfg,
+        )
+    return records
+
+
+def run_grpo_training(cfg: GRPOTrainConfig) -> None:
+    """Train a LoRA policy with multi-turn GRPO, observation masking, and Clip-Higher."""
+    import torch
+    import torch.nn.functional as F
+    from peft import LoraConfig, PeftModel, get_peft_model
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    seed_everything(cfg.seed)
+    out_dir = resolve_path(cfg.output_dir)
+    write_run_manifest(out_dir, cfg.model_dump(), cfg.seed)
+
+    env_client = build_env_client(cfg.engine)
+    query_encoder = None
+    if cfg.engine.embeddings_npy and resolve_path(cfg.engine.embeddings_npy).exists():
+        from prismsearch.data.embeddings import DenseQueryEncoder
+
+        query_encoder = DenseQueryEncoder(model_name=cfg.engine.embed_model)
+
+    with resolve_path(cfg.train_qa).open("r", encoding="utf-8") as fh:
+        train_qa = [json.loads(line) for line in fh][: cfg.max_samples]
+    logger.info("Loaded %d training queries | model=%s | G=%d", len(train_qa), cfg.model, cfg.group_size)
+
+    tokenizer = AutoTokenizer.from_pretrained(cfg.model, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    base_model = AutoModelForCausalLM.from_pretrained(
+        cfg.model, torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
+    )
+    if cfg.init_lora:
+        logger.info("Loading initial LoRA adapter from %s", cfg.init_lora)
+        model = PeftModel.from_pretrained(base_model, str(resolve_path(cfg.init_lora)), is_trainable=True)
+    else:
+        lora_cfg = LoraConfig(
+            r=cfg.lora_r,
+            lora_alpha=cfg.lora_r * 2,
+            lora_dropout=0.05,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(base_model, lora_cfg)
+
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.print_trainable_parameters()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=0.01)
+
+    metrics_path = out_dir / "train_metrics.jsonl"
+    skipped_zero_var = 0
+    total_steps = 0
+
+    for epoch in range(cfg.epochs):
+        for step_idx, qa in enumerate(train_qa):
+            t_step = time.perf_counter()
+            group_recs = run_batched_group_rollouts(
+                env_client=env_client,
+                model=model,
+                tokenizer=tokenizer,
+                qa_items=[qa] * cfg.group_size,
+                max_turns=cfg.max_turns,
+                top_k=cfg.engine.top_k,
+                summary_sents=cfg.engine.summary_sents,
+                summary_words=cfg.engine.summary_words,
+                enable_summary=cfg.engine.enable_summary,
+                temperature=cfg.temperature,
+                max_new_tokens=cfg.max_new_tokens,
+                two_action_baseline=cfg.two_action_baseline,
+                query_encoder=query_encoder,
+                reward_cfg=cfg.reward,
+            )
+
+            rewards = torch.tensor(
+                [r.reward.total for r in group_recs if r.reward is not None], dtype=torch.float32
+            )
+            std = rewards.std()
+            if std.item() < 1e-6:
+                skipped_zero_var += 1
+                continue
+            advantages = (rewards - rewards.mean()) / (std + 1e-6)
+
+            cached_trajs = []
+            total_group_tokens = 0.0
+            model.eval()
+            if hasattr(model.config, "use_cache"):
+                model.config.use_cache = False
+
+            for rec, adv in zip(group_recs, advantages, strict=True):
+                ids, mask = build_masked_trajectory_tensors(tokenizer, rec.messages)
+                if len(ids) > cfg.max_seq_len:
+                    ids, mask = ids[: cfg.max_seq_len], mask[: cfg.max_seq_len]
+                n_asst = sum(mask[1:])
+                if n_asst == 0:
+                    continue
+                input_t = torch.tensor([ids], dtype=torch.long, device=model.device)
+                mask_t = torch.tensor([mask[1:]], dtype=torch.float32, device=model.device)
+                target_ids = input_t[:, 1:]
+
+                with torch.no_grad():
+                    old_logits = model(input_t).logits[:, :-1, :]
+                    old_lp = (
+                        F.log_softmax(old_logits, dim=-1)
+                        .gather(-1, target_ids.unsqueeze(-1))
+                        .squeeze(-1)
+                        .detach()
+                    )
+                    del old_logits
+                    with model.disable_adapter():
+                        ref_logits = model(input_t).logits[:, :-1, :]
+                        ref_lp = (
+                            F.log_softmax(ref_logits, dim=-1)
+                            .gather(-1, target_ids.unsqueeze(-1))
+                            .squeeze(-1)
+                            .detach()
+                        )
+                        del ref_logits
+
+                total_group_tokens += float(n_asst)
+                cached_trajs.append((input_t, target_ids, mask_t, old_lp, ref_lp, adv.to(model.device)))
+
+            if not cached_trajs or total_group_tokens < 1.0:
+                continue
+
+            model.train()
+            last_loss = 0.0
+            for _ in range(cfg.ppo_epochs):
+                optimizer.zero_grad()
+                epoch_loss = 0.0
+                for input_t, target_ids, mask_t, old_lp, ref_lp, adv_t in cached_trajs:
+                    logits = model(input_t).logits[:, :-1, :]
+                    tok_lp = F.log_softmax(logits, dim=-1).gather(-1, target_ids.unsqueeze(-1)).squeeze(-1)
+                    del logits
+
+                    ratio = torch.exp(torch.clamp(tok_lp - old_lp, -20.0, 20.0))
+                    clipped_ratio = torch.clamp(ratio, 1.0 - cfg.eps_low, 1.0 + cfg.eps_high)
+                    surr = torch.minimum(ratio * adv_t, clipped_ratio * adv_t)
+                    kl = torch.exp(torch.clamp(ref_lp - tok_lp, -20.0, 20.0)) - (ref_lp - tok_lp) - 1.0
+                    loss = ((-surr + cfg.kl_beta * kl) * mask_t).sum() / total_group_tokens
+                    loss.backward()
+                    epoch_loss += loss.item()
+
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                last_loss = epoch_loss
+
+            total_steps += 1
+            mean_em = sum(r.reward.em for r in group_recs if r.reward) / cfg.group_size
+            mean_f1 = sum(r.reward.f1 for r in group_recs if r.reward) / cfg.group_size
+            mean_turns = sum(len(r.steps) for r in group_recs) / cfg.group_size
+            log_row = {
+                "epoch": epoch,
+                "step": total_steps,
+                "sample_idx": step_idx,
+                "mean_reward": round(rewards.mean().item(), 4),
+                "std_reward": round(std.item(), 4),
+                "mean_em": round(mean_em, 4),
+                "mean_f1": round(mean_f1, 4),
+                "mean_turns": round(mean_turns, 2),
+                "loss": round(last_loss, 5),
+                "skipped_zero_var": skipped_zero_var,
+                "step_sec": round(time.perf_counter() - t_step, 2),
+            }
+            append_jsonl_atomic(metrics_path, log_row)
+            if total_steps % 10 == 0 or total_steps == 1:
+                logger.info(
+                    "[ep=%d step=%d] R=%.3f EM=%.3f F1=%.3f turns=%.2f loss=%.4f skip0=%d (%.1fs)",
+                    epoch,
+                    total_steps,
+                    log_row["mean_reward"],
+                    mean_em,
+                    mean_f1,
+                    mean_turns,
+                    last_loss,
+                    skipped_zero_var,
+                    log_row["step_sec"],
+                )
+            if cfg.save_every > 0 and total_steps % cfg.save_every == 0:
+                ck = out_dir / f"checkpoint_step_{total_steps}"
+                model.save_pretrained(str(ck))
+                tokenizer.save_pretrained(str(ck))
+
+        ckpt_dir = out_dir / f"checkpoint_epoch_{epoch}"
+        model.save_pretrained(str(ckpt_dir))
+        tokenizer.save_pretrained(str(ckpt_dir))
+        logger.info("Saved checkpoint to %s", ckpt_dir)

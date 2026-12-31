@@ -1,0 +1,104 @@
+"""Pydantic v2 configuration schemas with strict key validation and YAML loading."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+from prismsearch.utils.repro import get_project_root
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+
+
+class EngineConfig(_StrictModel):
+    corpus_path: str = "data/processed/corpus.jsonl"
+    snapshot_path: str = "data/processed/corpus.psidx"
+    embeddings_npy: str = ""
+    embed_model: str = "intfloat/multilingual-e5-small"
+    vec_dim: int = Field(default=128, ge=8)
+    ivf_nlist: int = Field(default=64, ge=1)
+    build_vectors: bool = True
+    top_k: int = Field(default=5, ge=1)
+    summary_sents: int = Field(default=2, ge=1)
+    summary_words: int = Field(default=45, ge=8)
+    enable_summary: bool = True
+    server_url: str = ""
+
+
+class RewardConfig(_StrictModel):
+    lambda_ev: float = Field(default=0.30, ge=0.0)
+    lambda_cost: float = Field(default=0.20, ge=0.0)
+    free_turns: int = Field(default=3, ge=0)
+    obs_char_budget: int = Field(default=2400, ge=200)
+    jaccard_dup_thresh: float = Field(default=0.85, ge=0.1, le=1.0)
+
+
+class GRPOTrainConfig(_StrictModel):
+    seed: int = 42
+    model: str = "Qwen/Qwen2.5-3B-Instruct"
+    init_lora: str = ""
+    train_qa: str = "data/processed/train_qa.jsonl"
+    output_dir: str = "checkpoints/grpo_3act"
+    group_size: int = Field(default=8, ge=2)
+    max_turns: int = Field(default=4, ge=1)
+    max_samples: int = Field(default=2000, ge=1)
+    epochs: int = Field(default=1, ge=1)
+    ppo_epochs: int = Field(default=2, ge=1)
+    eps_low: float = Field(default=0.20, gt=0.0, lt=1.0)
+    eps_high: float = Field(default=0.28, gt=0.0, lt=2.0)
+    lora_r: int = Field(default=32, ge=4)
+    lr: float = Field(default=1e-5, gt=0.0)
+    kl_beta: float = Field(default=0.015, ge=0.0)
+    temperature: float = Field(default=0.8, ge=0.0)
+    max_new_tokens: int = Field(default=384, ge=32)
+    max_seq_len: int = Field(default=3072, ge=256)
+    save_every: int = Field(default=100, ge=0)
+    two_action_baseline: bool = False
+    engine: EngineConfig = Field(default_factory=EngineConfig)
+    reward: RewardConfig = Field(default_factory=RewardConfig)
+
+
+class SelfEvolutionConfig(_StrictModel):
+    seed: int = 42
+    model: str = "Qwen/Qwen2.5-3B-Instruct"
+    base_lora: str = "checkpoints/grpo_3act/checkpoint_epoch_0"
+    train_qa: str = "data/processed/train_qa.jsonl"
+    output_dir: str = "checkpoints/self_evolution"
+    max_samples: int = Field(default=1000, ge=1)
+    group_size: int = Field(default=8, ge=2)
+    unlock_attempts: int = Field(default=4, ge=1)
+    max_turns: int = Field(default=4, ge=1)
+    rft_epochs: int = Field(default=2, ge=1)
+    rft_lr: float = Field(default=2e-5, gt=0.0)
+    max_seq_len: int = Field(default=3072, ge=256)
+    mastered_keep_ratio: float = Field(default=0.10, ge=0.0, le=1.0)
+    engine: EngineConfig = Field(default_factory=EngineConfig)
+    reward: RewardConfig = Field(default_factory=RewardConfig)
+
+
+def resolve_path(raw_path: str, base_dir: Path | None = None) -> Path:
+    """Resolve relative paths against the project root."""
+    p = Path(raw_path)
+    if p.is_absolute():
+        return p
+    return (base_dir or get_project_root()) / p
+
+
+def load_yaml_config(
+    yaml_path: str | Path,
+    schema: type[BaseModel],
+    overrides: dict[str, Any] | None = None,
+) -> Any:
+    """Load and validate a YAML file against a strict Pydantic schema."""
+    path = resolve_path(str(yaml_path))
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if overrides:
+        for key, val in overrides.items():
+            if val is not None:
+                raw[key] = val
+    return schema.model_validate(raw)
