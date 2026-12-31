@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -20,6 +22,7 @@
 
 #include "explain.hpp"
 #include "posting_codec.hpp"
+#include "ranking.hpp"
 #include "simd_vector.hpp"
 #include "summarizer.hpp"
 #include "tokenizer.hpp"
@@ -35,6 +38,7 @@ struct SearchHit {
   std::string category;
   size_t raw_chars = 0;
   size_t snippet_chars = 0;
+  std::map<std::string, float> rank_features;
 };
 
 struct SearchResponse {
@@ -69,14 +73,25 @@ struct EngineStats {
 
 class SearchEngine {
  public:
-  static constexpr char kSnapshotMagic[8] = {'P', 'R', 'I', 'S', 'M', '0', '0', '2'};
-  static constexpr uint32_t kSnapshotVersion = 2;
+  static constexpr char kSnapshotMagic[8] = {'P', 'R', 'I', 'S', 'M', '0', '0', '3'};
+  static constexpr uint32_t kSnapshotVersion = 3;
 
-  explicit SearchEngine(size_t vec_dim = 128, size_t ivf_nlist = 64)
-      : vec_dim_(vec_dim), ivf_nlist_(ivf_nlist) {}
+  explicit SearchEngine(size_t vec_dim = 128, size_t ivf_nlist = 64, float title_weight = 2.0f,
+                        float phrase_boost = 0.35f, float hash_rrf_weight = 0.15f,
+                        float dense_rrf_weight = 0.85f)
+      : ranking_{title_weight, phrase_boost, hash_rrf_weight, dense_rrf_weight},
+        vec_dim_(vec_dim),
+        ivf_nlist_(ivf_nlist) {
+    ranking_.Validate();
+    if (!vec_dim || !ivf_nlist)
+      throw std::invalid_argument("Vector dimensions and IVF list count must be positive");
+  }
 
   void AddDocument(const std::string& doc_id, const std::string& title, const std::string& text,
                    int year = 0, const std::string& category = "") {
+    if (doc_id.empty() || doc_id_to_lid_.count(doc_id))
+      throw std::invalid_argument("Document IDs must be non-empty and unique");
+    built_ = false;
     uint32_t lid = static_cast<uint32_t>(docs_.size());
     doc_id_to_lid_[doc_id] = lid;
     DocRecord rec;
@@ -94,23 +109,36 @@ class SearchEngine {
 
     RebuildColumnarMetadata();
 
-    std::unordered_map<std::string, std::vector<std::pair<uint32_t, uint8_t>>> raw_inv;
+    struct Frequencies {
+      uint32_t body = 0, title = 0;
+    };
+    struct RawPosting {
+      uint32_t lid;
+      uint8_t body, title;
+    };
+    std::unordered_map<std::string, std::vector<RawPosting>> raw_inv;
     doc_len_.assign(N, 0);
-    double sum_dl = 0.0;
-    std::vector<std::vector<std::string>> doc_toks(N);
+    title_len_.assign(N, 0);
+    std::vector<std::vector<std::string>> doc_toks(build_vectors ? N : 0);
     for (uint32_t lid = 0; lid < N; ++lid) {
-      std::string combined = docs_[lid].title + " " + docs_[lid].title + " " + docs_[lid].text;
-      auto toks = TokenizeBilingual(combined);
-      doc_len_[lid] = static_cast<uint32_t>(toks.size());
-      sum_dl += doc_len_[lid];
-      std::unordered_map<std::string, uint32_t> tf;
-      for (const auto& t : toks) tf[t]++;
+      auto title = TokenizeBilingual(docs_[lid].title);
+      auto body = TokenizeBilingual(docs_[lid].text);
+      title_len_[lid] = static_cast<uint32_t>(title.size());
+      doc_len_[lid] = static_cast<uint32_t>(body.size());
+      std::unordered_map<std::string, Frequencies> tf;
+      for (const auto& t : title) ++tf[t].title;
+      for (const auto& t : body) ++tf[t].body;
       for (const auto& [t, c] : tf) {
-        raw_inv[t].push_back({lid, static_cast<uint8_t>(std::min<uint32_t>(255, c))});
+        raw_inv[t].push_back({lid, static_cast<uint8_t>(std::min(255u, c.body)),
+                              static_cast<uint8_t>(std::min(255u, c.title))});
       }
-      if (build_vectors) doc_toks[lid] = std::move(toks);
+      if (build_vectors) {
+        body.insert(body.end(), std::make_move_iterator(title.begin()),
+                    std::make_move_iterator(title.end()));
+        doc_toks[lid] = std::move(body);
+      }
     }
-    avgdl_ = (N > 0) ? (sum_dl / N) : 1.0;
+    RebuildFieldNorms();
 
     inverted_.clear();
     inverted_.reserve(raw_inv.size());
@@ -125,16 +153,18 @@ class SearchEngine {
     for (auto& [term, list] : raw_inv) {
       const size_t df = list.size();
       float idf = static_cast<float>(std::log((N - df + 0.5) / (df + 0.5) + 1.0));
+      FieldPosting cp;
+      cp.title_tfs.resize(df);
       id_tmp.resize(df);
       tf_tmp.resize(df);
       for (size_t i = 0; i < df; ++i) {
-        id_tmp[i] = list[i].first;
-        tf_tmp[i] = list[i].second;
+        id_tmp[i] = list[i].lid;
+        tf_tmp[i] = list[i].body;
+        cp.title_tfs[i] = list[i].title;
       }
       stats_.total_postings += df;
       stats_.raw_posting_bytes += df * 4;
 
-      CompressedPosting cp;
       cp.EncodeFromSorted(id_tmp, tf_tmp, idf, stats_.count_dgap, stats_.count_simdbp,
                           stats_.count_bitmap, enc_tmp);
       stats_.compressed_posting_bytes += cp.encoded_bytes;
@@ -162,9 +192,14 @@ class SearchEngine {
   }
 
   void SetExternalEmbeddings(const float* fp32_matrix, size_t n_docs, size_t dim) {
+    if (!built_ || !dim)
+      throw std::invalid_argument("Build the index and use a nonempty embedding dimension first");
     if (n_docs != docs_.size()) {
       throw std::runtime_error("Embedding row count does not match doc_count");
     }
+    for (size_t i = 0; i < dim * n_docs; ++i)
+      if (!std::isfinite(fp32_matrix[i]))
+        throw std::invalid_argument("Non-finite document embedding");
     vec_dim_ = dim;
     vec_u8_.assign(n_docs * vec_dim_, 128);
     std::vector<float> tmp(dim);
@@ -225,6 +260,7 @@ class SearchEngine {
       write_str(d.category);
     }
     write_raw(doc_len_.data(), doc_len_.size() * sizeof(uint32_t));
+    write_raw(title_len_.data(), title_len_.size() * sizeof(uint32_t));
 
     uint64_t n_terms = inverted_.size();
     write_pod(n_terms);
@@ -241,7 +277,10 @@ class SearchEngine {
       if (plen > 0) write_raw(cp.DataPtr(), plen);
       uint32_t tflen = static_cast<uint32_t>(cp.tfs.size());
       write_pod(tflen);
-      if (tflen > 0) write_raw(cp.tfs.data(), tflen);
+      if (tflen > 0) {
+        write_raw(cp.tfs.data(), tflen);
+        write_raw(cp.title_tfs.data(), tflen);
+      }
     }
 
     uint64_t vu8_sz = vec_u8_.size();
@@ -272,13 +311,15 @@ class SearchEngine {
     uint32_t ver = 0;
     ifs.read(magic, 8);
     ifs.read(reinterpret_cast<char*>(&ver), sizeof(ver));
-    if (!ifs || std::memcmp(magic, kSnapshotMagic, 8) != 0) {
+    const bool v2 = ifs && ver == 2 && std::memcmp(magic, "PRISM002", 8) == 0;
+    if (!ifs || (!v2 && std::memcmp(magic, kSnapshotMagic, 8) != 0)) {
       throw std::runtime_error("Invalid PrismSearch snapshot magic header: " + path);
     }
-    if (ver != kSnapshotVersion) {
+    if (!v2 && ver != kSnapshotVersion) {
       throw std::runtime_error("Unsupported PrismSearch snapshot version");
     }
 
+    built_ = false;
     uint32_t crc = 0;
     auto read_raw = [&](void* ptr, size_t bytes) {
       if (bytes == 0) return;
@@ -320,6 +361,8 @@ class SearchEngine {
     }
     doc_len_.resize(n_docs);
     read_raw(doc_len_.data(), n_docs * sizeof(uint32_t));
+    title_len_.resize(n_docs);
+    if (!v2) read_raw(title_len_.data(), n_docs * sizeof(uint32_t));
 
     uint64_t n_terms = 0;
     read_pod(n_terms);
@@ -329,7 +372,7 @@ class SearchEngine {
     for (uint64_t i = 0; i < n_terms; ++i) {
       std::string term;
       read_str(term);
-      CompressedPosting cp;
+      FieldPosting cp;
       uint8_t c_u8 = 0;
       read_pod(c_u8);
       cp.codec = static_cast<CodecType>(c_u8);
@@ -346,8 +389,13 @@ class SearchEngine {
       }
       uint32_t tflen = 0;
       read_pod(tflen);
+      if (tflen != cp.doc_count) throw std::runtime_error("Invalid posting frequency count");
       cp.tfs.resize(tflen);
-      if (tflen > 0) read_raw(cp.tfs.data(), tflen);
+      cp.title_tfs.resize(tflen);
+      if (tflen > 0) {
+        read_raw(cp.tfs.data(), tflen);
+        if (!v2) read_raw(cp.title_tfs.data(), tflen);
+      }
       inverted_.emplace(std::move(term), std::move(cp));
     }
 
@@ -376,6 +424,28 @@ class SearchEngine {
     if (!ifs || stored_crc != crc) {
       throw std::runtime_error("Snapshot CRC32 checksum mismatch: " + path);
     }
+    if (v2) {
+      // Legacy postings combined two title copies and the body. Recover their
+      // original fields from the stored documents, not from saturated counts.
+      inverted_.clear();
+      if (!external_embeddings_) {
+        BuildIndex(has_vectors_);
+      } else {
+        auto embeddings = std::move(vec_u8_);
+        auto centers = std::move(centroids_);
+        auto lists = std::move(ivf_lists_);
+        BuildIndex(false);
+        vec_u8_ = std::move(embeddings);
+        centroids_ = std::move(centers);
+        ivf_lists_ = std::move(lists);
+        ivf_nlist_eff_ = ivf_lists_.size();
+        external_embeddings_ = has_vectors_ = true;
+        stats_.vector_dim = vec_dim_;
+        stats_.vector_uint8_bytes = vec_u8_.size();
+      }
+      return;
+    }
+    RebuildFieldNorms();
     RebuildColumnarMetadata();
     built_ = true;
   }
@@ -391,68 +461,32 @@ class SearchEngine {
     SearchResponse rsp;
     if (!built_ || docs_.empty()) return rsp;
 
-    FilterSpec fs = ParseFilter(filter_expr);
-    auto qtoks = TokenizeBilingual(query);
-
-    std::unordered_map<std::string, float> q_idf;
-    std::vector<std::string> q_terms;
-    std::vector<float> q_weights;
-    float wsum = 0.0f;
-    for (const auto& t : qtoks) {
-      if (q_idf.count(t)) continue;
-      auto it = inverted_.find(t);
-      float idf = (it != inverted_.end()) ? it->second.idf : 1.0f;
-      q_idf[t] = idf;
-      q_terms.push_back(t);
-      q_weights.push_back(idf);
-      wsum += idf;
-    }
-    if (wsum > 0.0f) {
-      for (float& w : q_weights) w /= wsum;
-    }
-
-    std::vector<std::pair<uint32_t, float>> bm25_ranked;
-    RunBM25(q_terms, fs, std::max<size_t>(top_k * 4, 30), bm25_ranked);
-    rsp.candidates_scored = bm25_ranked.size();
-
-    std::vector<std::pair<uint32_t, float>> final_ranked;
-    if (mode == "hybrid" && has_vectors_) {
-      std::vector<std::pair<uint32_t, float>> vec_ranked;
-      std::string vec_route;
-      const float* qv_ptr = (query_vec.size() == vec_dim_) ? query_vec.data() : nullptr;
-      RunVectorSearch(qtoks, qv_ptr, fs, std::max<size_t>(top_k * 4, 30), vec_ranked, vec_route);
-      rsp.candidates_scored += vec_ranked.size();
-      rsp.route_used = "hybrid(bm25+" + vec_route + ")";
-
-      std::unordered_map<uint32_t, float> rrf;
-      for (size_t i = 0; i < bm25_ranked.size(); ++i) rrf[bm25_ranked[i].first] += 1.0f / (60.0f + i + 1.0f);
-      for (size_t i = 0; i < vec_ranked.size(); ++i) rrf[vec_ranked[i].first] += 0.85f / (60.0f + i + 1.0f);
-      final_ranked.assign(rrf.begin(), rrf.end());
-      size_t keep = std::min(top_k, final_ranked.size());
-      std::partial_sort(final_ranked.begin(), final_ranked.begin() + keep, final_ranked.end(),
-                        [](const auto& a, const auto& b) {
-                          return a.second != b.second ? a.second > b.second : a.first < b.first;
-                        });
-      final_ranked.resize(keep);
-    } else {
-      rsp.route_used = fs.active ? "bm25+filter" : "bm25";
-      size_t keep = std::min(top_k, bm25_ranked.size());
-      final_ranked.assign(bm25_ranked.begin(), bm25_ranked.begin() + keep);
-    }
+    if (top_k == 0) return rsp;
+    QueryPlan q(query, inverted_);
+    const size_t window = CandidateWindow(top_k);
+    auto lanes = Retrieve(q, mode, ParseFilter(filter_expr), query_vec, window);
+    rsp.route_used = lanes.route;
+    rsp.candidates_scored = lanes.lexical.size() + lanes.vector.size();
+    const auto ranked = Rank(q, lanes, true);
 
     ExtractiveSummarizer summarizer(summary_sents, summary_words);
-    rsp.hits.reserve(final_ranked.size());
-    for (const auto& [lid, sc] : final_ranked) {
+    const size_t keep = std::min(top_k, ranked.size());
+    rsp.hits.reserve(keep);
+    for (size_t i = 0; i < keep; ++i) {
+      const auto& row = ranked[i];
+      const auto lid = row.lid;
       const auto& d = docs_[lid];
       SearchHit h;
       h.doc_id = d.doc_id;
       h.title = d.title;
-      h.score = sc;
+      h.score = row.score;
+      h.rank_features = row.Features();
       h.year = d.year;
       h.category = d.category;
       h.raw_chars = d.text.size();
-      if (enable_summary && !q_terms.empty() && d.text.size() > static_cast<size_t>(summary_words * 4)) {
-        h.snippet = summarizer.Summarize(d.text, q_terms, q_weights);
+      if (enable_summary && !q.terms.empty() &&
+          d.text.size() > static_cast<size_t>(summary_words * 4)) {
+        h.snippet = summarizer.Summarize(d.text, q.terms, q.weights);
       } else {
         h.snippet = d.text;
       }
@@ -526,44 +560,33 @@ class SearchEngine {
   ExplainResult ExplainTrajectory(const std::vector<TrajectoryStep>& steps,
                                   const std::vector<std::string>& gold_doc_ids,
                                   const std::string& gold_answer, size_t top_k = 5) const {
-    auto replay_rank = [&](const TrajectoryStep& st, const FilterSpec& fs, uint32_t glid) -> int {
-      auto qtoks = TokenizeBilingual(st.query);
-      std::vector<std::string> q_terms;
-      std::unordered_set<std::string> seen;
-      for (const auto& t : qtoks) {
-        if (seen.insert(t).second) q_terms.push_back(t);
+    // Cache each step and filter variant once across all supporting documents.
+    // A wider first-stage candidate pool is diagnostic only. Keep its ranks
+    // separate so it cannot silently change the ranks shown to the agent.
+    using RankMap = std::unordered_map<uint32_t, ReplayRanks>;
+    std::unordered_map<const TrajectoryStep*, RankMap> filtered, unfiltered;
+    const auto window = CandidateWindow(top_k);
+    auto replay_rank = [&](const TrajectoryStep& st, const FilterSpec& fs, uint32_t glid) {
+      auto& cache = fs.active ? filtered : unfiltered;
+      auto [it, first] = cache.try_emplace(&st);
+      auto& ranks = it->second;
+      if (first && built_) {
+        QueryPlan q(st.query, inverted_);
+        auto lanes = Retrieve(q, st.mode, fs, st.query_vec, std::max<size_t>(500, window));
+        // The lane order is independent of truncation (including score ties).
+        auto deep_lanes = lanes;
+        deep_lanes.Truncate(500);
+        const auto deep = Rank(q, deep_lanes, false);
+        for (size_t i = 0; i < std::min<size_t>(500, deep.size()); ++i)
+          ranks[deep[i].lid].deep = static_cast<int>(i + 1);
+        lanes.Truncate(window);
+        const auto online = Rank(q, lanes, true);
+        for (size_t i = 0; i < online.size(); ++i)
+          ranks[online[i].lid].online = static_cast<int>(i + 1);
       }
-
-      std::vector<std::pair<uint32_t, float>> bm25_res;
-      RunBM25(q_terms, fs, 500, bm25_res);
-
-      if (st.mode == "hybrid" && has_vectors_) {
-        std::vector<std::pair<uint32_t, float>> vec_res;
-        std::string route_tmp;
-        const float* qv_ptr = (st.query_vec.size() == vec_dim_) ? st.query_vec.data() : nullptr;
-        RunVectorSearch(qtoks, qv_ptr, fs, 500, vec_res, route_tmp);
-        std::unordered_map<uint32_t, float> rrf;
-        for (size_t i = 0; i < bm25_res.size(); ++i) rrf[bm25_res[i].first] += 1.0f / (60.0f + i + 1.0f);
-        for (size_t i = 0; i < vec_res.size(); ++i) rrf[vec_res[i].first] += 0.85f / (60.0f + i + 1.0f);
-        std::vector<std::pair<uint32_t, float>> fused(rrf.begin(), rrf.end());
-        size_t keep = std::min<size_t>(500, fused.size());
-        std::partial_sort(fused.begin(), fused.begin() + keep, fused.end(),
-                          [](const auto& a, const auto& b) {
-                            return a.second != b.second ? a.second > b.second : a.first < b.first;
-                          });
-        fused.resize(keep);
-        for (size_t r = 0; r < fused.size(); ++r) {
-          if (fused[r].first == glid) return static_cast<int>(r + 1);
-        }
-        return -1;
-      }
-
-      for (size_t r = 0; r < bm25_res.size(); ++r) {
-        if (bm25_res[r].first == glid) return static_cast<int>(r + 1);
-      }
-      return -1;
+      auto pos = ranks.find(glid);
+      return pos == ranks.end() ? ReplayRanks{} : pos->second;
     };
-
     return RunExplainTrajectory(docs_, doc_id_to_lid_, replay_rank, steps, gold_doc_ids, gold_answer, top_k);
   }
 
@@ -571,6 +594,91 @@ class SearchEngine {
   size_t NumDocs() const { return docs_.size(); }
 
  private:
+  struct Retrieval {
+    ScoredList lexical, vector;
+    float vector_weight = 0;
+    std::string route;
+
+    void Truncate(size_t window) {
+      if (lexical.size() > window) lexical.resize(window);
+      if (vector.size() > window) vector.resize(window);
+    }
+  };
+
+  // Preserve the first-stage window across search, batch and trajectory replay.
+  size_t CandidateWindow(size_t k) const {
+    if (k > docs_.size() / 4) return docs_.size();
+    return std::min(docs_.size(), std::max<size_t>(30, k * 4));
+  }
+
+  Retrieval Retrieve(const QueryPlan& q, const std::string& mode, const FilterSpec& fs,
+                     const std::vector<float>& vec, size_t window) const {
+    Retrieval out;
+    RunBM25(q.terms, fs, window, out.lexical);
+    out.route = fs.active ? "bm25+filter" : "bm25";
+    if (mode != "hybrid" || !has_vectors_) return out;
+
+    const float weight =
+        external_embeddings_ ? ranking_.dense_rrf_weight : ranking_.hash_rrf_weight;
+    if (weight == 0) return out;
+    const float* query_vector = nullptr;
+    if (external_embeddings_) {
+      // Never compare a token-hash query with learned document embeddings.
+      const float norm = vec.size() == vec_dim_ ? DotFP32SIMD(vec.data(), vec.data(), vec_dim_) : 0;
+      if (!std::isfinite(norm) || norm < 1e-16f) {
+        out.route += "+dense_query_unavailable";
+        return out;
+      }
+      query_vector = vec.data();
+    } else if (!vec.empty() || out.lexical.empty()) {
+      out.route += vec.empty() ? "+no_lexical_match" : "+hash_index_external_query";
+      return out;
+    }
+
+    std::string vector_route;
+    RunVectorSearch(q.tokens, query_vector, fs, window, out.vector, vector_route);
+    out.vector_weight = weight;
+    out.route = std::string("hybrid(bm25+") + (external_embeddings_ ? "dense:" : "hash:") +
+                vector_route + ")";
+    return out;
+  }
+
+  std::vector<RankedDocument> Rank(const QueryPlan& q, const Retrieval& lanes, bool rerank) const {
+    auto rows =
+        FuseCandidates(lanes.lexical, lanes.vector, lanes.vector_weight, external_embeddings_);
+    for (auto& row : rows) {
+      if (rerank) {
+        const auto& doc = docs_[row.lid];
+        row.Rescore(q, doc.title, doc.text, ranking_.phrase_boost);
+      } else {
+        row.score = row.base;
+      }
+    }
+    std::sort(rows.begin(), rows.end(), [](const RankedDocument& a, const RankedDocument& b) {
+      return a.score != b.score ? a.score > b.score : a.lid < b.lid;
+    });
+    return rows;
+  }
+
+  struct FieldPosting : CompressedPosting {
+    // Parallel with tfs (body). A single doc ID stream gives the union df.
+    std::vector<uint8_t> title_tfs;
+  };
+
+  void RebuildFieldNorms() {
+    auto normalize = [](const std::vector<uint32_t>& lengths, float b,
+                        std::vector<float>& inverse) {
+      const double sum = std::accumulate(lengths.begin(), lengths.end(), 0.0);
+      const double mean = sum > 0 ? sum / lengths.size() : 1.0;
+      inverse.resize(lengths.size());
+      for (size_t i = 0; i < lengths.size(); ++i)
+        inverse[i] = static_cast<float>(1.0 / (1.0 - b + b * lengths[i] / mean));
+      return mean;
+    };
+    avgdl_ = normalize(doc_len_, 0.75f, body_norm_);
+    normalize(title_len_, 0.30f, title_norm_);
+  }
+
   struct CompiledFilter {
     bool active = false;
     bool impossible = false;
@@ -655,18 +763,20 @@ class SearchEngine {
     touched.clear();
 
     constexpr float k1 = 1.2f;
-    constexpr float b = 0.75f;
-    const float inv_avgdl = 1.0f / static_cast<float>(avgdl_);
 
     for (const auto& t : q_terms) {
       auto it = inverted_.find(t);
       if (it == inverted_.end()) continue;
       const auto& cp = it->second;
       const float idf = cp.idf;
+      size_t offset = 0;
       cp.ForEach([&](uint32_t lid, uint8_t tf_u8) {
+        const uint8_t title_tf = cp.title_tfs[offset++];
         if (cf.active && !MatchCompiledFilter(lid, cf)) return;
-        float tf = static_cast<float>(tf_u8);
-        float denom = tf + k1 * (1.0f - b + b * static_cast<float>(doc_len_[lid]) * inv_avgdl);
+        // BM25F: combine normalized field frequencies *before* saturation.
+        const float tf =
+            tf_u8 * body_norm_[lid] + ranking_.title_weight * title_tf * title_norm_[lid];
+        const float denom = tf + k1;
         float sc = idf * (tf * (k1 + 1.0f)) / denom;
         if (stamp[lid] != cur_gen) {
           stamp[lid] = cur_gen;
@@ -680,9 +790,7 @@ class SearchEngine {
     out.reserve(touched.size());
     for (uint32_t lid : touched) out.push_back({lid, acc[lid]});
     size_t k = std::min(keep_k, out.size());
-    std::partial_sort(out.begin(), out.begin() + k, out.end(), [](const auto& a, const auto& b) {
-      return a.second != b.second ? a.second > b.second : a.first < b.first;
-    });
+    std::partial_sort(out.begin(), out.begin() + k, out.end(), ScoreOrder);
     out.resize(k);
   }
 
@@ -761,8 +869,7 @@ class SearchEngine {
           out.push_back({d, DotUint8SIMD(q_scaled.data(), q_bias, &vec_u8_[d * vec_dim_], vec_dim_)});
         }
         size_t k = std::min(keep_k, out.size());
-        std::partial_sort(out.begin(), out.begin() + k, out.end(),
-                          [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::partial_sort(out.begin(), out.begin() + k, out.end(), ScoreOrder);
         out.resize(k);
         return;
       }
@@ -774,8 +881,9 @@ class SearchEngine {
     for (size_t c = 0; c < ivf_nlist_eff_; ++c) {
       cs[c] = {DotFP32SIMD(q_fp.data(), &centroids_[c * vec_dim_], vec_dim_), static_cast<uint32_t>(c)};
     }
-    std::partial_sort(cs.begin(), cs.begin() + nprobe, cs.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::partial_sort(cs.begin(), cs.begin() + nprobe, cs.end(), [](const auto& a, const auto& b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
     for (size_t p = 0; p < nprobe; ++p) {
       for (uint32_t d : ivf_lists_[cs[p].second]) {
         if (cf.active && !MatchCompiledFilter(d, cf)) continue;
@@ -783,11 +891,13 @@ class SearchEngine {
       }
     }
     size_t k = std::min(keep_k, out.size());
-    std::partial_sort(out.begin(), out.begin() + k, out.end(),
-                      [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::partial_sort(out.begin(), out.begin() + k, out.end(), ScoreOrder);
     out.resize(k);
   }
 
+  RankingOptions ranking_;
+  std::vector<uint32_t> title_len_;
+  std::vector<float> body_norm_, title_norm_;
   std::vector<DocRecord> docs_;
   std::unordered_map<std::string, uint32_t> doc_id_to_lid_;
   std::vector<uint32_t> doc_len_;
@@ -796,7 +906,7 @@ class SearchEngine {
   std::unordered_map<std::string, uint16_t> cat_to_id_;
   std::vector<std::vector<uint32_t>> cat_postings_;
   double avgdl_ = 1.0;
-  std::unordered_map<std::string, CompressedPosting> inverted_;
+  std::unordered_map<std::string, FieldPosting> inverted_;
 
   size_t vec_dim_ = 128;
   size_t ivf_nlist_ = 64;

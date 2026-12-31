@@ -24,6 +24,8 @@ class SearchHit:
     def raw_chars(self) -> int: ...
     @property
     def snippet_chars(self) -> int: ...
+    @property
+    def rank_features(self) -> dict[str, float]: ...
 
 class SearchResponse:
     @property
@@ -72,6 +74,10 @@ class ExplainDocTrace:
     @property
     def best_filtered_rank(self) -> int: ...
     @property
+    def deep_unfiltered_rank(self) -> int: ...
+    @property
+    def deep_filtered_rank(self) -> int: ...
+    @property
     def returned_in_topk(self) -> bool: ...
     @property
     def answer_in_snippet(self) -> bool: ...
@@ -111,7 +117,15 @@ class EngineStats:
     def count_bitmap(self) -> int: ...
 
 class SearchEngine:
-    def __init__(self, vec_dim: int = 128, ivf_nlist: int = 64) -> None: ...
+    def __init__(
+        self,
+        vec_dim: int = 128,
+        ivf_nlist: int = 64,
+        title_weight: float = 2.0,
+        phrase_boost: float = 0.35,
+        hash_rrf_weight: float = 0.15,
+        dense_rrf_weight: float = 0.85,
+    ) -> None: ...
     def add_document(
         self,
         doc_id: str,

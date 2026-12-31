@@ -69,7 +69,19 @@ inline void TokenizeBilingualView(std::string_view text, EmitFn&& emit) {
           ++wlen;
           ++i;
         }
-        if (wlen >= 2) {
+        // One-character version numbers and language identifiers carry meaning:
+        // "GPT-4", "C++" and "C#" must not collapse to an empty or identical query.
+        if (wlen == 1 && std::isalpha(static_cast<unsigned char>(ascii_buf[0])) && i < n) {
+          if (text[i] == '#') {
+            ascii_buf[wlen++] = '#';
+            ++i;
+          } else if (i + 1 < n && text[i] == '+' && text[i + 1] == '+') {
+            ascii_buf[wlen++] = '+';
+            ascii_buf[wlen++] = '+';
+            i += 2;
+          }
+        }
+        if (wlen >= 2 || (wlen == 1 && std::isdigit(static_cast<unsigned char>(ascii_buf[0])))) {
           std::string_view tok = heap_fallback.empty()
                                      ? std::string_view(ascii_buf, wlen)
                                      : std::string_view(heap_fallback);

@@ -24,6 +24,10 @@ class EngineConfig(_StrictModel):
     embed_model: str = "intfloat/multilingual-e5-small"
     vec_dim: int = Field(default=128, ge=8)
     ivf_nlist: int = Field(default=64, ge=1)
+    title_weight: float = Field(default=2.0, gt=0.0, le=10.0, allow_inf_nan=False)
+    phrase_boost: float = Field(default=0.35, ge=0.0, le=10.0, allow_inf_nan=False)
+    hash_rrf_weight: float = Field(default=0.15, ge=0.0, le=10.0, allow_inf_nan=False)
+    dense_rrf_weight: float = Field(default=0.85, ge=0.0, le=10.0, allow_inf_nan=False)
     build_vectors: bool = True
     top_k: int = Field(default=5, ge=1)
     summary_sents: int = Field(default=2, ge=1)
@@ -37,19 +41,45 @@ class RewardConfig(_StrictModel):
     lambda_cost: float = Field(default=0.20, ge=0.0)
     free_turns: int = Field(default=3, ge=0)
     obs_char_budget: int = Field(default=2400, ge=200)
-    jaccard_dup_thresh: float = Field(default=0.85, ge=0.1, le=1.0)
+    jaccard_dup_thresh: int | float = Field(default=0.85, ge=0.1, le=1.0)
+
+
+class WarmupSFTConfig(_StrictModel):
+    seed: int = 42
+    model: str = "Qwen/Qwen3-4B"
+    attn_implementation: str = "auto"
+    train_qa: str = "data/processed/train_qa.jsonl"
+    output_dir: str = "checkpoints/warmup_sft"
+    candidate_queries: int = Field(default=360, ge=8)
+    attempts_per_query: int = Field(default=4, ge=1)
+    rollout_batch_prompts: int = Field(default=4, ge=1)
+    target_trajectories: int = Field(default=240, ge=8)
+    max_turns: int = Field(default=4, ge=1)
+    temperature: float = Field(default=0.7, gt=0.0)
+    max_new_tokens: int = Field(default=640, ge=32)
+    max_seq_len: int = Field(default=4096, ge=256)
+    lora_r: int = Field(default=32, ge=4)
+    sft_epochs: int = Field(default=2, ge=1)
+    sft_lr: float = Field(default=2e-5, gt=0.0)
+    grad_accum_steps: int = Field(default=4, ge=1)
+    use_guided_diversity: bool = True
+    engine: EngineConfig = Field(default_factory=EngineConfig)
+    reward: RewardConfig = Field(default_factory=RewardConfig)
 
 
 class GRPOTrainConfig(_StrictModel):
     seed: int = 42
-    model: str = "Qwen/Qwen2.5-3B-Instruct"
+    model: str = "Qwen/Qwen3-4B"
+    attn_implementation: str = "auto"
     init_lora: str = ""
     train_qa: str = "data/processed/train_qa.jsonl"
     eval_qa: str = "data/processed/dev_qa.jsonl"
     output_dir: str = "checkpoints/grpo_3act"
     group_size: int = Field(default=8, ge=2)
+    rollout_batch_prompts: int = Field(default=2, ge=1)
+    grad_accum_prompts: int = Field(default=8, ge=1)
     max_turns: int = Field(default=4, ge=1)
-    max_samples: int = Field(default=2000, ge=1)
+    max_samples: int = Field(default=1600, ge=1)
     epochs: int = Field(default=1, ge=1)
     ppo_epochs: int = Field(default=2, ge=1)
     eps_low: float = Field(default=0.20, gt=0.0, lt=1.0)
@@ -57,32 +87,40 @@ class GRPOTrainConfig(_StrictModel):
     lora_r: int = Field(default=32, ge=4)
     lr: float = Field(default=1e-5, gt=0.0)
     kl_beta: float = Field(default=0.015, ge=0.0)
-    temperature: float = Field(default=0.8, ge=0.0)
-    max_new_tokens: int = Field(default=384, ge=32)
-    max_seq_len: int = Field(default=3072, ge=256)
-    save_every: int = Field(default=100, ge=0)
-    eval_every: int = Field(default=100, ge=0)
+    temperature: float = Field(default=0.7, ge=0.0)
+    max_new_tokens: int = Field(default=640, ge=32)
+    max_seq_len: int = Field(default=4096, ge=256)
+    save_every: int = Field(default=25, ge=0)
+    eval_every: int = Field(default=25, ge=0)
     eval_samples: int = Field(default=50, ge=1)
     resume: bool = True
     two_action_baseline: bool = False
+    rollout_api_base: str = ""
+    rollout_api_key: str = "EMPTY"
+    rollout_concurrency: int = Field(default=16, ge=1)
     engine: EngineConfig = Field(default_factory=EngineConfig)
     reward: RewardConfig = Field(default_factory=RewardConfig)
 
 
 class SelfEvolutionConfig(_StrictModel):
     seed: int = 42
-    model: str = "Qwen/Qwen2.5-3B-Instruct"
-    base_lora: str = "checkpoints/grpo_3act/checkpoint_epoch_0"
+    model: str = "Qwen/Qwen3-4B"
+    attn_implementation: str = "auto"
+    base_lora: str = "checkpoints/grpo_3act/best_lora"
     train_qa: str = "data/processed/train_qa.jsonl"
     output_dir: str = "checkpoints/self_evolution"
-    max_samples: int = Field(default=1000, ge=1)
+    max_samples: int = Field(default=800, ge=1)
     group_size: int = Field(default=8, ge=2)
+    rollout_batch_prompts: int = Field(default=2, ge=1)
     unlock_attempts: int = Field(default=4, ge=1)
     max_turns: int = Field(default=4, ge=1)
+    max_new_tokens: int = Field(default=640, ge=32)
     rft_epochs: int = Field(default=2, ge=1)
     rft_lr: float = Field(default=2e-5, gt=0.0)
-    max_seq_len: int = Field(default=3072, ge=256)
+    max_seq_len: int = Field(default=4096, ge=256)
     mastered_keep_ratio: float = Field(default=0.10, ge=0.0, le=1.0)
+    run_unlock_ablation: bool = True
+    ablation_max_deadlocked: int = Field(default=100, ge=1)
     engine: EngineConfig = Field(default_factory=EngineConfig)
     reward: RewardConfig = Field(default_factory=RewardConfig)
 

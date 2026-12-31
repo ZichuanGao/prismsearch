@@ -1,16 +1,21 @@
 seed: 42
-model: Qwen/Qwen2.5-3B-Instruct
-base_lora: checkpoints/grpo_3act/checkpoint_epoch_0
+model: Qwen/Qwen3-4B
+attn_implementation: auto
+base_lora: checkpoints/grpo_3act/best_lora
 train_qa: data/processed/train_qa.jsonl
 output_dir: checkpoints/self_evolution
-max_samples: 1000
+max_samples: 800
 group_size: 8
+rollout_batch_prompts: 2
 unlock_attempts: 4
 max_turns: 4
+max_new_tokens: 640
 rft_epochs: 2
 rft_lr: 2.0e-5
-max_seq_len: 3072
+max_seq_len: 4096
 mastered_keep_ratio: 0.10
+run_unlock_ablation: true
+ablation_max_deadlocked: 100
 engine:
   corpus_path: data/processed/corpus.jsonl
   snapshot_path: data/processed/corpus.psidx

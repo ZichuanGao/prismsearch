@@ -75,6 +75,17 @@ def run_api_pilot(
         len(pending_items),
     )
 
+    query_encoder = None
+    if (
+        pending_items
+        and not two_action_baseline
+        and engine_cfg.embeddings_npy
+        and resolve_path(engine_cfg.embeddings_npy).is_file()
+    ):
+        from prismsearch.data.embeddings import DenseQueryEncoder
+
+        query_encoder = DenseQueryEncoder(model_name=engine_cfg.embed_model).encode
+
     write_lock = threading.Lock()
     reward_cfg = RewardConfig(lambda_ev=0.0 if two_action_baseline else 0.30)
 
@@ -90,6 +101,7 @@ def run_api_pilot(
             enable_summary=engine_cfg.enable_summary,
             two_action_baseline=two_action_baseline,
             reward_cfg=reward_cfg,
+            query_encoder=query_encoder,
         )
         row = {
             "qid": rec.qid,

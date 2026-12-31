@@ -1,4 +1,8 @@
-"""XML action protocol for 3-action PrismSearch and 2-action baseline agents."""
+"""XML action protocol for 3-action PrismSearch, 2-action baseline, and RAG baselines.
+
+Observation blocks are wrapped inside <tool_response>...</tool_response> so Qwen3 and ChatML
+multi-step tool templates preserve assistant <think>...</think> reasoning across search hops.
+"""
 
 from __future__ import annotations
 
@@ -22,7 +26,7 @@ Example:
 <think>E001 identifies Ludwig van Beethoven; E002 states he was born in Bonn, Germany.</think><answer cite="E001,E002">Germany</answer>
 
 Rules:
-- Place <think>...</think> before the action tag and emit exactly one action per turn.
+- Keep <think> focused and under 120 words per turn, then emit exactly one action tag.
 - Retrieve supporting evidence before answering rather than guessing from memory.
 - Keep <answer> concise and cite only doc_ids observed in <obs> blocks."""
 
@@ -37,7 +41,13 @@ Example:
 <think>Beethoven was born in Bonn, Germany.</think><answer>Germany</answer>
 
 Rules:
-- Place <think>...</think> before the action tag and keep <answer> concise."""
+- Keep <think> focused and under 120 words per turn, then emit one action tag and keep <answer> concise."""
+
+SYSTEM_PROMPT_DIRECT_COT = """You are a question-answering assistant.
+Reason briefly inside <think>...</think> and provide your final concise answer (entity or short phrase only) inside <answer>...</answer> without calling search tools."""
+
+SYSTEM_PROMPT_SINGLE_TURN_RAG = """You are a retrieval-augmented question-answering assistant.
+Given the retrieved <obs> passages, reason briefly inside <think>...</think> and output your concise final answer with supporting citations inside <answer cite="DOC_ID">concise answer</answer>."""
 
 OFFLINE_HINT_MARKER = "\n[Offline Diagnostic Hint for Training Unlock]:"
 
@@ -161,12 +171,13 @@ def parse_agent_turn(text: str) -> ParsedAction:
 
 
 def format_search_obs(search_rsp: Any) -> str:
-    """Format a SearchResponseDTO into an <obs> block."""
+    """Format a SearchResponseDTO into a <tool_response>-wrapped <obs> block."""
     if not search_rsp.hits:
-        return (
+        inner = (
             "<obs>No documents matched your query. Try broadening keywords, relaxing filter, "
             'or mode="hybrid".</obs>'
         )
+        return f"<tool_response>\n{inner}\n</tool_response>"
     parts = [f'<obs route="{search_rsp.route_used}">']
     for i, h in enumerate(search_rsp.hits, 1):
         meta = f"year={h.year}" if h.year else ""
@@ -175,11 +186,14 @@ def format_search_obs(search_rsp: Any) -> str:
         meta_str = f" ({meta})" if meta else ""
         parts.append(f"[{i}] {h.doc_id} | {h.title}{meta_str}: {h.snippet}")
     parts.append("</obs>")
-    return "\n".join(parts)
+    inner = "\n".join(parts)
+    return f"<tool_response>\n{inner}\n</tool_response>"
 
 
 def format_read_obs(read_rsp: Any) -> str:
-    """Format a ReadResponseDTO into an <obs> block."""
+    """Format a ReadResponseDTO into a <tool_response>-wrapped <obs> block."""
     if not read_rsp.found:
-        return f"<obs>Document {read_rsp.doc_id} not found.</obs>"
-    return f'<obs doc_id="{read_rsp.doc_id}">\nTitle: {read_rsp.title}\n{read_rsp.content}\n</obs>'
+        inner = f"<obs>Document {read_rsp.doc_id} not found.</obs>"
+        return f"<tool_response>\n{inner}\n</tool_response>"
+    inner = f'<obs doc_id="{read_rsp.doc_id}">\nTitle: {read_rsp.title}\n{read_rsp.content}\n</obs>'
+    return f"<tool_response>\n{inner}\n</tool_response>"

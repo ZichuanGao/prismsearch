@@ -89,6 +89,7 @@ class SearchRequest(BaseModel):
     summary_sents: int = Field(default=2, ge=1, le=10)
     summary_words: int = Field(default=45, ge=8, le=300)
     enable_summary: bool = True
+    include_rank_features: bool = False
     query_vec: list[float] = Field(default_factory=list, max_length=4096)
 
 
@@ -100,6 +101,7 @@ class BatchSearchRequest(BaseModel):
     summary_sents: int = Field(default=2, ge=1, le=10)
     summary_words: int = Field(default=45, ge=8, le=300)
     enable_summary: bool = True
+    include_rank_features: bool = False
     num_threads: int = Field(default=0, ge=0, le=128)
     query_vecs: list[list[float]] = Field(default_factory=list, max_length=1024)
 
@@ -128,7 +130,7 @@ class ExplainRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=500)
 
 
-def _ser_search(dto: SearchResponseDTO) -> dict[str, Any]:
+def _ser_search(dto: SearchResponseDTO, include_rank_features: bool = False) -> dict[str, Any]:
     return {
         "route_used": dto.route_used,
         "latency_us": round(dto.latency_us, 2),
@@ -138,7 +140,8 @@ def _ser_search(dto: SearchResponseDTO) -> dict[str, Any]:
                 "doc_id": h.doc_id,
                 "title": h.title,
                 "snippet": h.snippet,
-                "score": round(h.score, 4),
+                "score": h.score if include_rank_features else round(h.score, 4),
+                **({"rank_features": h.rank_features} if include_rank_features else {}),
                 "year": h.year,
                 "category": h.category,
                 "raw_chars": h.raw_chars,
@@ -232,7 +235,7 @@ def create_app(
             req.query_vec,
         )
         metrics.record_search(rsp.route_used, rsp.latency_us / 1000.0)
-        return _ser_search(rsp)
+        return _ser_search(rsp, req.include_rank_features)
 
     @app.post("/batch_search")
     def batch_search(req: BatchSearchRequest) -> dict[str, Any]:
@@ -255,7 +258,7 @@ def create_app(
         return {
             "batch_size": len(rsps),
             "wall_ms": round(wall_ms, 2),
-            "results": [_ser_search(r) for r in rsps],
+            "results": [_ser_search(r, req.include_rank_features) for r in rsps],
         }
 
     @app.post("/read")

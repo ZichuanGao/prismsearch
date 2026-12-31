@@ -29,11 +29,18 @@ struct TrajectoryStep {
   std::vector<float> query_vec;
 };
 
+struct ReplayRanks {
+  int online = -1;
+  int deep = -1;
+};
+
 struct ExplainDocTrace {
   std::string gold_doc_id;
   bool in_corpus = false;
   int best_unfiltered_rank = -1;
   int best_filtered_rank = -1;
+  int deep_unfiltered_rank = -1;
+  int deep_filtered_rank = -1;
   bool returned_in_topk = false;
   bool answer_in_snippet = false;
   bool read_called = false;
@@ -96,71 +103,60 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
     }
 
     std::string offending_filter;
+    std::vector<bool> observed(required_spans.size(), false);
     for (const auto& st : steps) {
-      if (st.action == "read" && st.doc_id == gid) {
-        tr.read_called = true;
+      if (st.action == "read" && st.doc_id == gid) tr.read_called = true;
+      if (st.action != "search" && st.action != "read") continue;
+      if (st.action == "read" && st.doc_id != gid) continue;
+
+      // A focused read can itself be truncated. Only credit literal spans in
+      // the returned content, taking the union over all visible observations.
+      for (size_t idx = 0; idx < st.returned_doc_ids.size(); ++idx) {
+        if (st.returned_doc_ids[idx] != gid) continue;
         tr.returned_in_topk = true;
-        tr.answer_in_snippet = true;
-        continue;
+        if (idx >= st.returned_snippets.size()) continue;
+        const auto fragment = ToLowerAscii(st.returned_snippets[idx]);
+        for (size_t j = 0; j < required_spans.size(); ++j) {
+          if (ContainsSpanSafe(fragment, required_spans[j])) observed[j] = true;
+        }
       }
       if (st.action != "search") continue;
-
-      for (size_t idx = 0; idx < st.returned_doc_ids.size(); ++idx) {
-        if (st.returned_doc_ids[idx] == gid) {
-          tr.returned_in_topk = true;
-          if (idx < st.returned_snippets.size()) {
-            std::string snip_low = ToLowerAscii(st.returned_snippets[idx]);
-            if (required_spans.empty()) {
-              tr.answer_in_snippet = true;
-            } else {
-              bool all_preserved = true;
-              for (const auto& sp : required_spans) {
-                if (!ContainsSpanSafe(snip_low, sp)) {
-                  all_preserved = false;
-                  break;
-                }
-              }
-              if (all_preserved) tr.answer_in_snippet = true;
-            }
-          }
-        }
-      }
-
-      FilterSpec empty_fs;
-      int rk_unfilt = replay_rank(st, empty_fs, glid);
-      if (rk_unfilt != -1 && (tr.best_unfiltered_rank == -1 || rk_unfilt < tr.best_unfiltered_rank)) {
-        tr.best_unfiltered_rank = rk_unfilt;
-      }
-      FilterSpec fs = ParseFilter(st.filter);
-      if (fs.active) {
-        int rk_filt = replay_rank(st, fs, glid);
-        if (rk_filt != -1 && (tr.best_filtered_rank == -1 || rk_filt < tr.best_filtered_rank)) {
-          tr.best_filtered_rank = rk_filt;
-        }
-        if (rk_unfilt != -1 && rk_filt == -1 && offending_filter.empty()) {
-          offending_filter = st.filter;
-        }
-      } else {
-        if (rk_unfilt != -1 && (tr.best_filtered_rank == -1 || rk_unfilt < tr.best_filtered_rank)) {
-          tr.best_filtered_rank = rk_unfilt;
-        }
-      }
+      auto update_best = [](int& best, int rank) {
+        if (rank > 0 && (best < 0 || rank < best)) best = rank;
+      };
+      const auto before = replay_rank(st, FilterSpec{}, glid);
+      const auto fs = ParseFilter(st.filter);
+      const auto after = fs.active ? replay_rank(st, fs, glid) : before;
+      update_best(tr.best_unfiltered_rank, before.online);
+      update_best(tr.best_filtered_rank, after.online);
+      update_best(tr.deep_unfiltered_rank, before.deep);
+      update_best(tr.deep_filtered_rank, after.deep);
+      if (fs.active && (before.online > 0 || before.deep > 0) && after.online < 0 &&
+          after.deep < 0 && offending_filter.empty())
+        offending_filter = st.filter;
     }
 
+    tr.answer_in_snippet = !observed.empty() &&
+                           std::all_of(observed.begin(), observed.end(), [](bool v) { return v; });
     if (tr.returned_in_topk) {
-      if (tr.answer_in_snippet || tr.read_called) {
+      // Boolean questions can have no directly checkable span. Keep the
+      // existing E5 bucket, but do not assert that evidence was observed.
+      if (tr.answer_in_snippet || required_spans.empty()) {
         tr.doc_stage_cause = "E5_REASON_HALLUCINATION";
         halluc_docs.push_back(gid);
       } else {
         tr.doc_stage_cause = "E4_COMPRESS_LOSS";
         compress_loss_docs.push_back(gid);
       }
-    } else if (tr.best_unfiltered_rank != -1 && tr.best_filtered_rank == -1) {
+    } else if (!offending_filter.empty() && tr.best_filtered_rank < 0 &&
+               tr.deep_filtered_rank < 0) {
       tr.doc_stage_cause = "E2_FILTER_CUT";
       std::ostringstream oss;
-      oss << "filter=\"" << offending_filter
-          << "\" eliminated a relevant document (unfiltered rank #" << tr.best_unfiltered_rank << ")";
+      oss << "filter=\"" << offending_filter << "\" eliminated a relevant document";
       filter_cut_details.push_back(oss.str());
+    } else if (tr.best_filtered_rank < 0 && tr.deep_filtered_rank > 0) {
+      tr.doc_stage_cause = "E3_RANK_CUTOFF";
+      rank_cutoff_details.push_back("outside the online candidate window");
     } else if (tr.best_filtered_rank > static_cast<int>(top_k)) {
       tr.doc_stage_cause = "E3_RANK_CUTOFF";
       std::ostringstream oss;
@@ -207,12 +203,12 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
   } else {
     res.root_cause = "E5_REASON_HALLUCINATION";
     std::ostringstream oss;
-    oss << "All supporting evidence was present in retrieved context (";
+    oss << "Supporting documents were returned (";
     for (size_t i = 0; i < halluc_docs.size(); ++i) {
       if (i > 0) oss << ",";
       oss << halluc_docs[i];
     }
-    oss << "), yet the final answer was incorrect. Re-verify entity relations against retrieved text and output only the concise answer.";
+    oss << "). Check that the visible passages support each relation before answering.";
     res.diagnostic_hint = oss.str();
   }
   return res;

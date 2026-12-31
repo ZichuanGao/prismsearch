@@ -1,7 +1,8 @@
-"""Deduplicated HotpotQA corpus builder with temporal/category metadata and Chinese OOD split."""
+"""Multi-benchmark corpus builder: HotpotQA (with 15% filter slice), 2WikiMultiHopQA OOD, MuSiQue OOD, and ZH OOD."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -9,109 +10,14 @@ from typing import Any
 
 import pyarrow.parquet as pq
 
+from prismsearch.data.zh_ood import build_zh_ood_dataset
 from prismsearch.utils.logging import get_logger
 from prismsearch.utils.repro import get_project_root
 
 logger = get_logger(__name__)
 YEAR_RE = re.compile(r"\b(1[5-9]\d{2}|20[0-2]\d)\b")
 
-ZH_OOD_DOCS: list[dict[str, Any]] = [
-    {
-        "doc_id": "ZH0001",
-        "title": "2024年世界人工智能大会",
-        "text": "2024年7月，世界人工智能大会在上海世博中心举办。会议发布了《人工智能全球治理上海宣言》，重点讨论了具身智能与大模型开源生态。主办城市为上海。",
-        "year": 2024,
-        "category": "event",
-    },
-    {
-        "doc_id": "ZH0002",
-        "title": "2025年国务院政府工作报告",
-        "text": "2025年3月5日，国务院政府工作报告首次将具身智能和6G纳入未来产业培育清单，提出持续推进人工智能加行动并支持大模型广泛应用。",
-        "year": 2025,
-        "category": "policy",
-    },
-    {
-        "doc_id": "ZH0003",
-        "title": "上海世博中心",
-        "text": "上海世博中心位于上海市浦东新区世博大道1500号，于2009年竣工，曾作为2010年上海世博会核心场馆。所在行政区为浦东新区。",
-        "year": 2009,
-        "category": "place",
-    },
-    {
-        "doc_id": "ZH0004",
-        "title": "浦东新区张江科学城",
-        "text": "张江科学城坐落于上海市浦东新区中部，聚集了超过200家人工智能重点企业，其中包括多家大模型与人形机器人研发机构。",
-        "year": 2023,
-        "category": "place",
-    },
-    {
-        "doc_id": "ZH0005",
-        "title": "DeepSeek-R1技术报告",
-        "text": "2025年1月，深度求索发布了推理大模型DeepSeek-R1，采用基于可验证奖励的纯强化学习算法GRPO显著提升了数学与代码推理能力，总部位于杭州。",
-        "year": 2025,
-        "category": "tech",
-    },
-    {
-        "doc_id": "ZH0006",
-        "title": "杭州市高新区滨江",
-        "text": "杭州高新区滨江成立于1990年，是浙江省数字经济核心区，聚集了云计算、大模型与搜索引擎基础设施研发团队。",
-        "year": 1990,
-        "category": "place",
-    },
-    {
-        "doc_id": "ZH0007",
-        "title": "2023年杭州亚运会",
-        "text": "第19届亚洲运动会于2023年9月23日至10月8日在浙江杭州举行，主体育场为杭州奥体中心体育场（大莲花）。",
-        "year": 2023,
-        "category": "event",
-    },
-    {
-        "doc_id": "ZH0008",
-        "title": "杭州奥体中心体育场",
-        "text": "杭州奥体中心体育场俗称大莲花，位于杭州市滨江区与萧山区交界的钱塘江南岸，总建筑面积约21.6万平方米，设计座位数80800个。",
-        "year": 2019,
-        "category": "place",
-    },
-]
-
-ZH_OOD_QA: list[dict[str, Any]] = [
-    {
-        "id": "zh_01",
-        "question": "2024年发布人工智能全球治理上海宣言的大会举办场馆位于上海哪个行政区？",
-        "answer": "浦东新区",
-        "type": "bridge",
-        "level": "hard",
-        "gold_doc_ids": ["ZH0001", "ZH0003"],
-        "filter_hint": "year>=2024",
-    },
-    {
-        "id": "zh_02",
-        "question": "2025年1月采用GRPO算法发布DeepSeek-R1的公司总部所在城市，其2023年亚运会主体育场俗称什么？",
-        "answer": "大莲花",
-        "type": "bridge",
-        "level": "hard",
-        "gold_doc_ids": ["ZH0005", "ZH0007", "ZH0008"],
-        "filter_hint": "year>=2023",
-    },
-    {
-        "id": "zh_03",
-        "question": "2025年政府工作报告首次纳入未来产业清单的具身智能，曾在2024年哪座城市的世博中心被重点讨论？",
-        "answer": "上海",
-        "type": "bridge",
-        "level": "medium",
-        "gold_doc_ids": ["ZH0002", "ZH0001"],
-        "filter_hint": "year>=2024",
-    },
-    {
-        "id": "zh_04",
-        "question": "2023年杭州亚运会主体育场的设计座位数是多少？",
-        "answer": "80800",
-        "type": "bridge",
-        "level": "medium",
-        "gold_doc_ids": ["ZH0007", "ZH0008"],
-        "filter_hint": "year>=2019",
-    },
-]
+ZH_OOD_DOCS, ZH_OOD_QA = build_zh_ood_dataset()
 
 
 def infer_year(text: str) -> int:
@@ -138,13 +44,53 @@ def normalize_title(title: str) -> str:
     return re.sub(r"\s+", " ", title.strip())
 
 
+def _text_sig(text: str) -> str:
+    norm = re.sub(r"\s+", " ", text.strip().lower())
+    return hashlib.md5(norm.encode("utf-8")).hexdigest()[:12]
+
+
+def _augment_filter_disambiguation(
+    qa_items: list[dict[str, Any]],
+    doc_by_id: dict[str, dict[str, Any]],
+    target_ratio: float = 0.15,
+) -> int:
+    """Enrich ~15% of eligible training/dev questions with Hop-1 year+category scope hints."""
+    if target_ratio <= 0.0 or not qa_items:
+        return 0
+    target_count = int(round(len(qa_items) * target_ratio))
+    augmented = 0
+    stride = max(1, int(round(1.0 / target_ratio)))
+
+    for idx, item in enumerate(qa_items):
+        if augmented >= target_count:
+            break
+        if idx % stride != 0 and augmented + (len(qa_items) - idx) > target_count:
+            continue
+        hop1_id = item["gold_doc_ids"][0]
+        doc = doc_by_id.get(hop1_id)
+        if not doc:
+            continue
+        yr = int(doc.get("year", 0))
+        cat = str(doc.get("category", "general"))
+        if yr < 1850 or cat == "general":
+            continue
+        item["question"] = f"Focusing on the {yr} {cat} record, {item['question']}"
+        item["filter_hint"] = f"year>={yr};type={cat}"
+        augmented += 1
+    return augmented
+
+
 def prepare_hotpotqa_dataset(
     raw_dir: Path | None = None,
     out_dir: Path | None = None,
     max_train: int = 12000,
     dev_size: int = 1000,
     test_size: int = 1000,
+    ood_2wiki_size: int = 500,
+    ood_musique_size: int = 500,
+    filter_aug_ratio: float = 0.15,
 ) -> dict[str, int]:
+    """Build unified deduplicated passage corpus and zero-overlap train/dev/test/OOD splits."""
     root = get_project_root()
     raw = raw_dir or (root / "data/raw")
     out = out_dir or (root / "data/processed")
@@ -155,8 +101,48 @@ def prepare_hotpotqa_dataset(
     logger.info("Loaded HotpotQA rows: train=%d, validation=%d", len(train_tbl), len(val_tbl))
 
     title_to_doc: dict[str, dict[str, Any]] = {}
+    doc_by_id: dict[str, dict[str, Any]] = {}
+    title_sig_to_id: dict[tuple[str, str], str] = {}
 
-    def ingest(rows: list[dict[str, Any]], max_rows: int | None = None) -> list[dict[str, Any]]:
+    def _register_hotpot_doc(nt: str, text: str) -> str:
+        if nt not in title_to_doc:
+            did = f"D{len(doc_by_id) + 1:06d}"
+            rec = {
+                "doc_id": did,
+                "title": nt,
+                "text": text,
+                "year": infer_year(text),
+                "category": infer_category(nt, text),
+            }
+            title_to_doc[nt] = rec
+            doc_by_id[did] = rec
+            title_sig_to_id[(nt, _text_sig(text))] = did
+        return str(title_to_doc[nt]["doc_id"])
+
+    def _register_ood_doc(nt: str, text: str, prefix: str, counter: list[int]) -> str:
+        sig = _text_sig(text)
+        if (nt, sig) in title_sig_to_id:
+            return title_sig_to_id[(nt, sig)]
+        existing = title_to_doc.get(nt)
+        if existing is not None and text[:120].lower() in existing["text"].lower():
+            title_sig_to_id[(nt, sig)] = str(existing["doc_id"])
+            return str(existing["doc_id"])
+        counter[0] += 1
+        did = f"{prefix}{counter[0]:06d}"
+        rec = {
+            "doc_id": did,
+            "title": nt,
+            "text": text,
+            "year": infer_year(text),
+            "category": infer_category(nt, text),
+        }
+        if nt not in title_to_doc:
+            title_to_doc[nt] = rec
+        doc_by_id[did] = rec
+        title_sig_to_id[(nt, sig)] = did
+        return did
+
+    def ingest_hotpot(rows: list[dict[str, Any]], max_rows: int | None = None) -> list[dict[str, Any]]:
         qa_items: list[dict[str, Any]] = []
         limit = len(rows) if max_rows is None else min(len(rows), max_rows)
         for row in rows[:limit]:
@@ -167,16 +153,7 @@ def prepare_hotpotqa_dataset(
                 text = " ".join(s.strip() for s in sents if s and s.strip())
                 if not nt or not text:
                     continue
-                if nt not in title_to_doc:
-                    did = f"D{len(title_to_doc) + 1:06d}"
-                    title_to_doc[nt] = {
-                        "doc_id": did,
-                        "title": nt,
-                        "text": text,
-                        "year": infer_year(text),
-                        "category": infer_category(nt, text),
-                    }
-                local_ids[nt] = title_to_doc[nt]["doc_id"]
+                local_ids[nt] = _register_hotpot_doc(nt, text)
 
             sf = row["supporting_facts"]
             gold_titles = list(dict.fromkeys(normalize_title(t) for t in sf["title"]))
@@ -185,7 +162,7 @@ def prepare_hotpotqa_dataset(
                 continue
             qa_items.append(
                 {
-                    "id": row["id"],
+                    "id": str(row["id"]),
                     "question": row["question"].strip(),
                     "answer": row["answer"].strip(),
                     "type": row.get("type", "bridge"),
@@ -196,29 +173,144 @@ def prepare_hotpotqa_dataset(
             )
         return qa_items
 
-    val_qa = ingest(val_tbl)
-    train_qa = ingest(train_tbl, max_rows=max_train + 500)[:max_train]
+    val_qa = ingest_hotpot(val_tbl)
+    train_qa = ingest_hotpot(train_tbl, max_rows=max_train + 500)[:max_train]
     dev_qa = val_qa[:dev_size]
     test_qa = val_qa[dev_size : dev_size + test_size]
+
+    held_out_q_norm = {re.sub(r"\s+", " ", x["question"].strip().lower()) for x in (dev_qa + test_qa)}
+    train_qa = [
+        x for x in train_qa if re.sub(r"\s+", " ", x["question"].strip().lower()) not in held_out_q_norm
+    ]
+
+    # 2WikiMultiHopQA Held-Out OOD split (never enters train_qa)
+    ood_2wiki_qa: list[dict[str, Any]] = []
+    two_wiki_path = raw / "2wikimultihopqa_dev.parquet"
+    if two_wiki_path.exists() and ood_2wiki_size > 0:
+        w_rows = pq.read_table(two_wiki_path).to_pylist()
+        w_cnt = [0]
+        train_q_norm = {re.sub(r"\s+", " ", x["question"].strip().lower()) for x in train_qa}
+        for row in w_rows:
+            if len(ood_2wiki_qa) >= ood_2wiki_size:
+                break
+            q_str = str(row["question"]).strip()
+            if re.sub(r"\s+", " ", q_str.lower()) in train_q_norm:
+                continue
+            ctx_list = json.loads(row["context"]) if isinstance(row["context"], str) else row["context"]
+            sf_list = (
+                json.loads(row["supporting_facts"])
+                if isinstance(row["supporting_facts"], str)
+                else row["supporting_facts"]
+            )
+            local_ids: dict[str, str] = {}
+            for entry in ctx_list:
+                nt = normalize_title(str(entry[0]))
+                sents = entry[1]
+                text = " ".join(str(s).strip() for s in sents if s and str(s).strip())
+                if not nt or not text:
+                    continue
+                local_ids[nt] = _register_ood_doc(nt, text, "W", w_cnt)
+            gold_titles = list(dict.fromkeys(normalize_title(str(x[0])) for x in sf_list))
+            gold_doc_ids = [local_ids[t] for t in gold_titles if t in local_ids]
+            if len(gold_doc_ids) < 2:
+                continue
+            ood_2wiki_qa.append(
+                {
+                    "id": f"2wiki_{row['_id']}",
+                    "question": q_str,
+                    "answer": str(row["answer"]).strip(),
+                    "type": str(row.get("type", "compositional")),
+                    "level": "hard",
+                    "gold_doc_ids": gold_doc_ids,
+                    "gold_titles": gold_titles,
+                }
+            )
+
+    # MuSiQue-Ans 2-4 hop Held-Out OOD split (never enters train_qa)
+    ood_musique_qa: list[dict[str, Any]] = []
+    musique_path = raw / "musique_ans_v1.0_dev.jsonl"
+    if musique_path.exists() and ood_musique_size > 0:
+        m_cnt = [0]
+        train_q_norm = {re.sub(r"\s+", " ", x["question"].strip().lower()) for x in train_qa}
+        with musique_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if len(ood_musique_qa) >= ood_musique_size:
+                    break
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if not row.get("answerable", True):
+                    continue
+                q_str = str(row["question"]).strip()
+                if re.sub(r"\s+", " ", q_str.lower()) in train_q_norm:
+                    continue
+                gold_doc_ids = []
+                gold_titles = []
+                for para in row.get("paragraphs", []):
+                    nt = normalize_title(str(para.get("title", "")))
+                    text = str(para.get("paragraph_text", "")).strip()
+                    if not nt or not text:
+                        continue
+                    did = _register_ood_doc(nt, text, "M", m_cnt)
+                    if para.get("is_supporting") and did not in gold_doc_ids:
+                        gold_doc_ids.append(did)
+                        gold_titles.append(nt)
+                if len(gold_doc_ids) < 2:
+                    continue
+                hop_tag = str(row["id"]).split("__")[0] if "__" in str(row["id"]) else "multihop"
+                ood_musique_qa.append(
+                    {
+                        "id": f"musique_{row['id']}",
+                        "question": q_str,
+                        "answer": str(row["answer"]).strip(),
+                        "type": hop_tag,
+                        "level": "hard",
+                        "gold_doc_ids": gold_doc_ids,
+                        "gold_titles": gold_titles,
+                    }
+                )
+
+    train_aug = _augment_filter_disambiguation(train_qa, doc_by_id, target_ratio=filter_aug_ratio)
+    dev_aug = _augment_filter_disambiguation(dev_qa, doc_by_id, target_ratio=filter_aug_ratio)
+
+    all_docs = list(doc_by_id.values()) + ZH_OOD_DOCS
+    all_doc_ids = {d["doc_id"] for d in all_docs}
+    for split_name, split_items in (
+        ("train_qa", train_qa),
+        ("dev_qa", dev_qa),
+        ("test_qa", test_qa),
+        ("ood_2wiki_qa", ood_2wiki_qa),
+        ("ood_musique_qa", ood_musique_qa),
+        ("zh_ood_qa", ZH_OOD_QA),
+    ):
+        for item in split_items:
+            missing = [g for g in item["gold_doc_ids"] if g not in all_doc_ids]
+            if missing:
+                raise RuntimeError(f"Split {split_name} item {item['id']} missing gold docs: {missing}")
 
     def _dump(path: Path, items: list[dict[str, Any]]) -> None:
         with path.open("w", encoding="utf-8") as fh:
             for item in items:
                 fh.write(json.dumps(item, ensure_ascii=False) + "\n")
 
-    all_docs = list(title_to_doc.values()) + ZH_OOD_DOCS
     _dump(out / "corpus.jsonl", all_docs)
     _dump(out / "train_qa.jsonl", train_qa)
     _dump(out / "dev_qa.jsonl", dev_qa)
     _dump(out / "test_qa.jsonl", test_qa)
+    _dump(out / "ood_2wiki_qa.jsonl", ood_2wiki_qa)
+    _dump(out / "ood_musique_qa.jsonl", ood_musique_qa)
     _dump(out / "zh_ood_qa.jsonl", ZH_OOD_QA)
 
     summary = {
         "corpus_docs": len(all_docs),
         "train_qa": len(train_qa),
+        "train_filter_augmented": train_aug,
         "dev_qa": len(dev_qa),
+        "dev_filter_augmented": dev_aug,
         "test_qa": len(test_qa),
+        "ood_2wiki_qa": len(ood_2wiki_qa),
+        "ood_musique_qa": len(ood_musique_qa),
         "zh_ood_qa": len(ZH_OOD_QA),
     }
-    logger.info("Prepared corpus and QA splits: %s", summary)
+    logger.info("Prepared multi-benchmark corpus and QA splits: %s", summary)
     return summary

@@ -1,4 +1,4 @@
-"""Full 155k-passage integration test covering snapshot cold load, ZH OOD, and self-evolution."""
+"""Full-corpus integration test covering snapshot cold load, ZH OOD, and self-evolution."""
 
 from __future__ import annotations
 
@@ -22,18 +22,23 @@ from prismsearch.rlvr.rollout import run_multi_turn_rollout
 
 
 @pytest.mark.slow
-def test_155k_snapshot_zh_ood_and_self_evolution(tmp_path: Path) -> None:
+def test_snapshot_zh_ood_and_self_evolution(tmp_path: Path) -> None:
     cfg = load_yaml_config("configs/env.yaml", EngineConfig)
     if not resolve_path(cfg.corpus_path).exists():
-        pytest.skip("155k corpus not present")
+        pytest.skip("Full corpus not present")
 
+    # Never reuse or overwrite the working engine snapshot.
+    cfg.snapshot_path = str(tmp_path / "corpus.psidx")
+    with resolve_path(cfg.corpus_path).open("rb") as stream:
+        expected_docs = sum(1 for line in stream if line.strip())
+    assert expected_docs > 0
     InProcessClient.from_config(cfg, auto_save_snapshot=True)
     assert resolve_path(cfg.snapshot_path).exists()
 
     t0 = time.perf_counter()
     client = InProcessClient.from_config(cfg)
     cold_sec = time.perf_counter() - t0
-    assert client.stats()["doc_count"] == 155002
+    assert client.stats()["doc_count"] == expected_docs
     assert cold_sec < 3.0, f"Snapshot cold load exceeded threshold: {cold_sec:.2f}s"
 
     zh_qa = [
@@ -63,8 +68,15 @@ def test_155k_snapshot_zh_ood_and_self_evolution(tmp_path: Path) -> None:
             '<think>80800。</think><answer cite="ZH0007,ZH0008">80800</answer>',
         ],
     }
+    by_id = {item["id"]: item for item in zh_qa}
+    assert len(by_id) == len(zh_qa)
+    assert zh_scripts.keys() <= by_id.keys()
+    # Check every QA reference. Only the four scripted cases have predefined actions.
     for item in zh_qa:
-        sc = zh_scripts[item["id"]]
+        for doc_id in item["gold_doc_ids"]:
+            assert client.read_doc(doc_id).found
+    for qid, sc in zh_scripts.items():
+        item = by_id[qid]
 
         def _zh_pol(
             _m: list[dict[str, str]],

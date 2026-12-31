@@ -29,6 +29,7 @@ class SearchHitDTO:
     category: str = ""
     raw_chars: int = 0
     snippet_chars: int = 0
+    rank_features: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -129,6 +130,7 @@ def _from_cpp_search(rsp: _core.SearchResponse) -> SearchResponseDTO:
                 category=h.category,
                 raw_chars=int(h.raw_chars),
                 snippet_chars=int(h.snippet_chars),
+                rank_features=h.rank_features,
             )
             for h in rsp.hits
         ],
@@ -146,8 +148,18 @@ class InProcessClient(SearchEnvClient):
 
     @classmethod
     def from_config(cls, cfg: EngineConfig, auto_save_snapshot: bool = False) -> InProcessClient:
+        def new_engine() -> _core.SearchEngine:
+            return _core.SearchEngine(
+                vec_dim=cfg.vec_dim,
+                ivf_nlist=cfg.ivf_nlist,
+                title_weight=cfg.title_weight,
+                phrase_boost=cfg.phrase_boost,
+                hash_rrf_weight=cfg.hash_rrf_weight,
+                dense_rrf_weight=cfg.dense_rrf_weight,
+            )
+
         t0 = time.perf_counter()
-        engine = _core.SearchEngine(vec_dim=cfg.vec_dim, ivf_nlist=cfg.ivf_nlist)
+        engine = new_engine()
         snap_path = resolve_path(cfg.snapshot_path) if cfg.snapshot_path else None
         emb_path = resolve_path(cfg.embeddings_npy) if cfg.embeddings_npy else None
         has_ext_emb = bool(emb_path and emb_path.exists())
@@ -164,7 +176,7 @@ class InProcessClient(SearchEnvClient):
                 return cls(engine)
             except RuntimeError as exc:
                 logger.warning("Rebuilding index after snapshot load mismatch (%s)", exc)
-                engine = _core.SearchEngine(vec_dim=cfg.vec_dim, ivf_nlist=cfg.ivf_nlist)
+                engine = new_engine()
 
         corpus_path = resolve_path(cfg.corpus_path)
         with corpus_path.open("r", encoding="utf-8") as fh:
@@ -283,6 +295,8 @@ class InProcessClient(SearchEnvClient):
                     "in_corpus": tr.in_corpus,
                     "best_unfiltered_rank": tr.best_unfiltered_rank,
                     "best_filtered_rank": tr.best_filtered_rank,
+                    "deep_unfiltered_rank": tr.deep_unfiltered_rank,
+                    "deep_filtered_rank": tr.deep_filtered_rank,
                     "returned_in_topk": tr.returned_in_topk,
                     "answer_in_snippet": tr.answer_in_snippet,
                     "read_called": tr.read_called,
@@ -376,6 +390,7 @@ class HttpClient(SearchEnvClient):
                 "summary_sents": summary_sents,
                 "summary_words": summary_words,
                 "enable_summary": enable_summary,
+                "include_rank_features": True,
                 "query_vec": query_vec or [],
             },
         )
@@ -404,6 +419,7 @@ class HttpClient(SearchEnvClient):
                 "summary_sents": summary_sents,
                 "summary_words": summary_words,
                 "enable_summary": enable_summary,
+                "include_rank_features": True,
                 "num_threads": num_threads,
                 "query_vecs": query_vecs or [],
             },

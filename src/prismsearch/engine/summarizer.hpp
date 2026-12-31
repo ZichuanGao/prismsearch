@@ -150,16 +150,83 @@ class ExtractiveSummarizer {
     if (start < n) push_trimmed(start, n);
   }
 
+  // Only scan long, selected sentences. For each possible right edge the most
+  // recent occurrence of each query term suffices to score distinct coverage.
+  template <typename QueryTable>
+  static std::string_view FocusWindow(std::string_view sent, const QueryTable& q_table,
+                                      size_t byte_budget) {
+    if (sent.size() <= byte_budget) return sent;
+    thread_local std::vector<size_t> last;
+    last.assign(q_table.size(), std::string_view::npos);
+    float best_score = 0.0f;
+    size_t best_begin = 0, best_width = byte_budget;
+    for (size_t end = 0; end < sent.size();) {
+      const size_t start = end++;
+      const bool ascii = static_cast<unsigned char>(sent[start]) < 0x80;
+      if (ascii) {
+        if (!IsAsciiWordChar(sent[start])) continue;
+        while (end < sent.size() && IsAsciiWordChar(sent[end])) ++end;
+        if (end == start + 1 && std::isalpha(static_cast<unsigned char>(sent[start]))) {
+          if (sent.substr(end, 2) == "++")
+            end += 2;
+          else if (end < sent.size() && sent[end] == '#')
+            ++end;
+        }
+      } else {
+        // Only a complete code point can end a CJK unigram or bigram.
+        while (end < sent.size() && (sent[end] & 0xC0) == 0x80) ++end;
+        if (end - start != 3) continue;
+      }
+      float score = 0.0f;
+      size_t begin = end;
+      for (size_t qi = 0; qi < q_table.size(); ++qi) {
+        const auto term = q_table[qi].term;
+        if (term.size() > byte_budget || term.size() > end) continue;
+        const size_t pos = end - term.size();
+        if (ascii) {
+          // The tokenizer folds ASCII query words to lowercase. Match a whole
+          // word even when it directly borders Han characters.
+          if (pos == start &&
+              std::equal(term.begin(), term.end(), sent.begin() + pos,
+                         [](char q, unsigned char c) { return q == std::tolower(c); })) {
+            last[qi] = pos;
+          }
+        } else if (sent.substr(pos, term.size()) == term) {
+          last[qi] = pos;
+        }
+        if (last[qi] != std::string_view::npos && end - last[qi] <= byte_budget) {
+          score += q_table[qi].weight;
+          begin = std::min(begin, last[qi]);
+        }
+      }
+      // Prefer the tighter cluster on ties, leaving more room for context.
+      if (score > best_score || (score > 0.0f && score == best_score && end - begin < best_width)) {
+        best_score = score;
+        best_begin = begin;
+        best_width = end - begin;
+      }
+    }
+    if (best_score == 0.0f) return SafeUtf8PrefixView(sent, byte_budget);
+    const size_t padding = (byte_budget - best_width) / 2;
+    size_t left = best_begin > padding ? best_begin - padding : 0;
+    left = std::min(left, sent.size() - byte_budget);
+    while (left < best_begin && (sent[left] & 0xC0) == 0x80) ++left;
+    return SafeUtf8PrefixView(sent.substr(left), byte_budget);
+  }
+
   template <typename QueryTable>
   static void AppendTrimmedSentence(std::string_view sent, const QueryTable& q_table,
                                     size_t word_budget, std::string& out) {
     size_t spaces = 0;
     for (char c : sent) {
       if (c == ' ') ++spaces;
+      if (static_cast<unsigned char>(c) >= 0x80 && sent.size() > word_budget * 6) {
+        out += FocusWindow(sent, q_table, word_budget * 6);
+        return;
+      }
     }
     if (spaces < 3) {
-      std::string_view cut = SafeUtf8PrefixView(sent, word_budget * 6);
-      out.append(cut.data(), cut.size());
+      out += FocusWindow(sent, q_table, word_budget * 6);
       return;
     }
 

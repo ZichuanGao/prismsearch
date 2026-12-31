@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -171,7 +172,8 @@ static void TestSnapshotRoundTripAndCrc() {
                    "event");
   env1.BuildIndex(true);
 
-  const std::string snap = "/tmp/test_prismsearch_unit.psidx";
+  const auto name = "prism-unit-" + std::to_string(std::random_device{}()) + ".psidx";
+  const std::string snap = (std::filesystem::temp_directory_path() / name).string();
   env1.SaveIndex(snap);
 
   SearchEngine env2;
@@ -206,7 +208,38 @@ static void TestSnapshotRoundTripAndCrc() {
   }
   std::remove(snap.c_str());
   assert(caught);
-  std::cout << "  ok | binary_snapshot_v2_crc32\n";
+  std::cout << "  ok | binary_snapshot_v3_crc32\n";
+}
+
+static void TestRankFeaturesAndReplay() {
+  SearchEngine engine(64, 4);
+  for (int i = 0; i < 48; ++i) {
+    engine.AddDocument(std::to_string(i), "Archive", i == 1 ? "red moon" : "moon red");
+  }
+  engine.BuildIndex(true);
+  auto text = engine.Search("red moon", "bm25", "", 2);
+  assert(text.hits[0].doc_id == "1");
+  const auto& detail = text.hits[0].rank_features;
+  assert(detail.at("lexical_rank") == 2 && detail.at("body_phrase") == 1);
+  assert(detail.at("final_score") > detail.at("base_score"));
+  auto hybrid = engine.Search("red moon", "hybrid", "", 2);
+  assert(hybrid.hits[0].doc_id == "1");
+  TrajectoryStep step;
+  step.action = "search";
+  step.query = "red moon";
+  step.mode = "hybrid";
+  for (const auto& hit : hybrid.hits) {
+    step.returned_doc_ids.push_back(hit.doc_id);
+    step.returned_snippets.push_back(hit.snippet);
+  }
+  auto trace = engine.ExplainTrajectory({step}, {"1", "47"}, "moon", 2);
+  assert(trace.doc_traces[0].best_filtered_rank == 1);
+  assert(trace.doc_traces[0].deep_filtered_rank == 2);
+  assert(trace.doc_traces[1].best_filtered_rank == -1);
+  assert(trace.doc_traces[1].deep_filtered_rank == 48);
+  assert(trace.doc_traces[1].doc_stage_cause == "E3_RANK_CUTOFF");
+  assert(engine.Search("nonexistentword", "hybrid").hits.empty());
+  std::cout << "  ok | field_ranking_and_replay\n";
 }
 
 int main() {
@@ -215,5 +248,6 @@ int main() {
   TestUtf8SummarizerAndFilter();
   TestColumnarFilterAndConcurrentBatch();
   TestSnapshotRoundTripAndCrc();
+  TestRankFeaturesAndReplay();
   return 0;
 }

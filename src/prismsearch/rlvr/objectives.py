@@ -1,4 +1,4 @@
-"""GRPO/DAPO mathematical objectives, fused log-probability helper, and trainer state checkpointing."""
+"""GRPO/DAPO mathematical objectives, multi-prompt accumulation scaling, and trainer state."""
 
 from __future__ import annotations
 
@@ -51,6 +51,11 @@ def compute_group_advantages_np(
     mean = float(np.mean(rewards))
     adv = ((rewards - mean) / (std + eps)).astype(np.float32)
     return adv, True
+
+
+def compute_accum_group_scale(num_valid_groups: int) -> float:
+    """Return 1/K loss scaling factor across K accumulated non-zero-variance prompt groups."""
+    return 1.0 / float(max(1, num_valid_groups))
 
 
 def compute_grpo_clipped_loss_np(

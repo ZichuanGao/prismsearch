@@ -18,7 +18,8 @@ PYBIND11_MODULE(_core, m) {
       .def_readonly("year", &SearchHit::year)
       .def_readonly("category", &SearchHit::category)
       .def_readonly("raw_chars", &SearchHit::raw_chars)
-      .def_readonly("snippet_chars", &SearchHit::snippet_chars);
+      .def_readonly("snippet_chars", &SearchHit::snippet_chars)
+      .def_readonly("rank_features", &SearchHit::rank_features);
 
   py::class_<SearchResponse>(m, "SearchResponse")
       .def_readonly("hits", &SearchResponse::hits)
@@ -51,6 +52,8 @@ PYBIND11_MODULE(_core, m) {
       .def_readonly("in_corpus", &ExplainDocTrace::in_corpus)
       .def_readonly("best_unfiltered_rank", &ExplainDocTrace::best_unfiltered_rank)
       .def_readonly("best_filtered_rank", &ExplainDocTrace::best_filtered_rank)
+      .def_readonly("deep_unfiltered_rank", &ExplainDocTrace::deep_unfiltered_rank)
+      .def_readonly("deep_filtered_rank", &ExplainDocTrace::deep_filtered_rank)
       .def_readonly("returned_in_topk", &ExplainDocTrace::returned_in_topk)
       .def_readonly("answer_in_snippet", &ExplainDocTrace::answer_in_snippet)
       .def_readonly("read_called", &ExplainDocTrace::read_called)
@@ -74,7 +77,10 @@ PYBIND11_MODULE(_core, m) {
       .def_readonly("count_bitmap", &EngineStats::count_bitmap);
 
   py::class_<SearchEngine>(m, "SearchEngine")
-      .def(py::init<size_t, size_t>(), py::arg("vec_dim") = 128, py::arg("ivf_nlist") = 64)
+      .def(py::init<size_t, size_t, float, float, float, float>(),
+           py::arg("vec_dim") = 128, py::arg("ivf_nlist") = 64,
+           py::arg("title_weight") = 2.0f, py::arg("phrase_boost") = 0.35f,
+           py::arg("hash_rrf_weight") = 0.15f, py::arg("dense_rrf_weight") = 0.85f)
       .def("add_document", &SearchEngine::AddDocument,
            py::arg("doc_id"), py::arg("title"), py::arg("text"),
            py::arg("year") = 0, py::arg("category") = "")
