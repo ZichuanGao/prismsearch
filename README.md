@@ -5,9 +5,10 @@
 **High-throughput C++17 search environment, verifiable multi-hop RLVR, and trajectory-attributed self-evolution.**
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![C++17](https://img.shields.io/badge/C%2B%2B-17%20(AVX2%2FOpenMP)-00599C.svg)](src/prismsearch/engine/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
+[![C++17](https://img.shields.io/badge/C%2B%2B-17%20(AVX2%20%7C%20NEON%20%7C%20OpenMP)-00599C.svg)](src/prismsearch/engine/)
+[![Typed: mypy](https://img.shields.io/badge/typed-mypy-2A6DB2.svg)](pyproject.toml)
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](pyproject.toml)
+[![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 
 English | [简体中文](README_ZH.md)
 
@@ -21,7 +22,7 @@ PrismSearch pairs a standalone C++17 retrieval engine with a multi-turn Reinforc
 
 Multi-turn search RLVR runs into three practical bottlenecks when built on typical Python RAG tooling:
 
-1. **Rollout environment latency.** Pure-Python BM25 retrievers run at ~5 QPS on 30k passages, turning environment I/O into the dominant cost of `G = 8` group rollouts. PrismSearch embeds an in-process C++17 engine with adaptive posting compression, AVX2+FMA `uint8` vector scoring, and OpenMP batch search, reaching **1,518.7 QPS** on 155,002 passages across 2 vCPUs.
+1. **Rollout environment latency.** Pure-Python BM25 retrievers run at ~5 QPS on 30k passages, turning environment I/O into the dominant cost of `G = 8` group rollouts. PrismSearch embeds an in-process C++17 engine with adaptive posting compression, SIMD `uint8` vector scoring (`AVX2+FMA` on x86-64, `NEON` on ARM64), columnar filter metadata, zero-allocation `string_view` sentence scoring, and OpenMP batch search, reaching **1,748.0 QPS** on 155,002 passages across 2 vCPUs.
 2. **Context explosion and black-box failures.** Returning raw passages across 4–5 search turns inflates prompt length and obscures where a trajectory broke. PrismSearch compresses snippets at the engine layer (**-50.7%** character reduction), gives the policy an explicit `<read>` zoom-in action, and runs offline 5-stage funnel attribution (`E1`–`E5`) on failed training trajectories.
 3. **Zero-variance GRPO deadlocks and reward hacking.** When all `G` rollouts fail on a hard multi-hop question, group advantages collapse to zero. PrismSearch uses engine-level diagnostic hints (never containing the gold answer) to self-unlock trajectories with the same base model, strips prompts and rejects any `<think>` hint leakage before masked RFT SFT, and scores trajectories with a smooth-gated verifiable reward.
 
@@ -30,10 +31,10 @@ Multi-turn search RLVR runs into three practical bottlenecks when built on typic
 ```mermaid
 flowchart TB
     subgraph Engine["C++17 Engine (src/prismsearch/engine/)"]
-        Codecs["Adaptive Posting Codecs\nD-gap LEB128 / SIMD-BP128 / 64-bit Bitmap\n+ thread_local Generation-Stamped BM25"]
-        Vec["AVX2+FMA uint8 Vector Index\nAlgebraic-Folded Dot + Selectivity Router\nPre-Filter Scan vs IVF"]
-        Sum["Extractive Summarizer\nQuery-IDF Sentence Scoring (-50.7% chars)\n+ UTF-8 Safe Boundary Truncation"]
-        Snap["CRC32 Binary Snapshot (.psidx)\n155k Cold Load in 0.67s"]
+        Codecs["Adaptive Posting Codecs\nD-gap LEB128 / SIMD-BP128 / 64-bit Bitmap\n+ Columnar Year/Category Postings"]
+        Vec["Cross-Platform SIMD uint8 Vector Index\nAVX2+FMA / ARM NEON Algebraic-Folded Dot\n+ Selectivity Router (Pre-Filter vs IVF)"]
+        Sum["Zero-Alloc Extractive Summarizer\nstring_view Query-IDF Scoring (-50.7% chars)\n+ UTF-8 Safe Boundary Truncation"]
+        Snap["CRC32 Binary Snapshot (.psidx v2)\n155k Cold Load in 0.64s"]
         Exp["Offline 5-Stage Attribution (E1..E5)\nBridge-Entity E4 + Hybrid Replay"]
         Codecs --> Sum
         Vec --> Sum
@@ -42,7 +43,7 @@ flowchart TB
     end
 
     subgraph Env["Environment & Protocol (env/ & rlvr/)"]
-        Client["SearchEnvClient\nInProcessClient (pybind11) | HttpClient (FastAPI)"]
+        Client["SearchEnvClient (Context-Managed)\nInProcessClient (pybind11) | HttpClient (FastAPI)"]
         Proto["Strict XML Protocol\n3-Action: search / read / answer(cite)\n2-Action: baseline ablation"]
         Rew["Gated Verifiable Reward\nEN+CJK EM/F1 + Observed Citation F1\n+ Duplicate Read & Jaccard Budget Penalty"]
         Sum --> Client
@@ -52,7 +53,7 @@ flowchart TB
     end
 
     subgraph Train["RLVR & Self-Evolution (rlvr/ & evolution/)"]
-        GRPO["LoRA-GRPO Trainer\nLockstep Batched Rollout + BatchSearch\nCumulative-Prefix Obs Masking\nClip-Higher [0.80, 1.28] + Dr.GRPO Norm"]
+        GRPO["Resumable LoRA-GRPO Trainer\nLockstep Rollout + Fused Cross-Entropy Logprobs\nCumulative-Prefix Obs Masking\nClip-Higher [0.80, 1.28] + Dr.GRPO Norm"]
         Curr["Pass@G Stratification\nMastered / Frontier / Deadlocked"]
         Evo["Self-Unlock & Masked RFT\nUser Hint Strip + CoT Leak Rejection\n-> Active Frontier Curriculum"]
         Rew --> GRPO
@@ -84,8 +85,8 @@ All numbers below were measured directly on a 2-vCPU cloud VM (Intel Xeon Gold 6
 
 | Metric | Result | Notes |
 | :--- | :--- | :--- |
-| Fresh index build | `8.16 s` | Ingest `0.49 s` + inverted & IVF build `7.67 s` (268,578 vocab, 6.98M postings) |
-| Binary snapshot load (`.psidx`, 129.76 MB) | **`0.67 s`** | **12.1x** faster cold start; CRC32-verified (`prismsearch serve` ready in `0.74 s`) |
+| Fresh index build | `8.20 s` | Ingest `0.42 s` + inverted, columnar filter, & IVF build `7.78 s` (268,578 vocab, 6.98M postings) |
+| Binary snapshot load (`.psidx`, 129.76 MB) | **`0.64 s`** | **12.7x** faster cold start; compile-time `constexpr` CRC32 verified |
 | Posting compression | **`2.73x`** | `26.63 MB -> 9.75 MB` (`107,836` D-gap, `10,748` SIMD-BP128, `10` Bitmap) |
 | Vector quantization (128d) | **`-75.0%`** | `75.68 MB (FP32) -> 18.92 MB (uint8)` |
 
@@ -93,43 +94,43 @@ All numbers below were measured directly on a 2-vCPU cloud VM (Intel Xeon Gold 6
 
 | Workload | P50 | P99 | Throughput | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| Single BM25 + Summary | `1.22 ms` | `3.07 ms` | — | Hop-1 Gold Hit@5: `93.2%`, context **-50.7%** chars |
-| Single Hybrid + Summary | `3.56 ms` | `5.52 ms` | — | Hop-1 Gold Hit@5: `86.3%` (default hash projection; see note below) |
-| OpenMP Batch-256 (BM25 + Summary) | — | — | **`1,518.7 QPS`** | `168.6 ms` wall time for 256 concurrent rollouts (2 vCPUs) |
-| OpenMP Batch-256 (Hybrid + Summary) | — | — | **`547.3 QPS`** | `467.7 ms` wall time for 256 concurrent rollouts (2 vCPUs) |
+| Single BM25 + Summary | `1.24 ms` | `3.01 ms` | — | Hop-1 Gold Hit@5: `93.2%`, context **-50.7%** chars |
+| Single Hybrid + Summary | `3.46 ms` | `5.54 ms` | — | Hop-1 Gold Hit@5: `86.3%` (default hash projection; see note below) |
+| OpenMP Batch-256 (BM25 + Summary) | — | — | **`1,748.0 QPS`** | `146.4 ms` wall time for 256 concurrent rollouts (2 vCPUs) |
+| OpenMP Batch-256 (Hybrid + Summary) | — | — | **`563.9 QPS`** | `454.0 ms` wall time for 256 concurrent rollouts (2 vCPUs) |
 
 ### Head-to-Head vs Python `rank-bm25` (same 30,000 HotpotQA passages, 64 queries)
 
 | Engine | Index Build | P50 Latency | QPS | Speedup |
 | :--- | :---: | :---: | :---: | :---: |
-| Python `rank-bm25` (no summarization) | `2.05 s` | `197.68 ms` | `4.9` | `1.0x` |
-| PrismSearch 1-thread (+ summarization) | `1.03 s` | `0.30 ms` | `3,019.2` | **`613.4x`** |
-| PrismSearch OpenMP 2-thread (+ summarization) | `1.03 s` | — | `5,826.1` | **`1,183.7x`** |
+| Python `rank-bm25` (no summarization) | `1.96 s` | `192.91 ms` | `5.0` | `1.0x` |
+| PrismSearch 1-thread (+ summarization) | `1.03 s` | `0.27 ms` | `3,192.9` | **`638.6x`** |
+| PrismSearch OpenMP 2-thread (+ summarization) | `1.03 s` | — | `6,365.5` | **`1,273.1x`** |
 
 > **Note on Hybrid vectors:** On CPU-only hosts, PrismSearch builds deterministic token-hash 128d vectors by default so `mode="hybrid"` works with zero GPU dependency. For production semantic recall on English + Chinese queries, encode the corpus with `intfloat/multilingual-e5-small` (384d) on a GPU (~60 s on RTX 4090, `56.8 MB` as `uint8`) using `prismsearch embed-corpus`.
 
 ## Installation & Quickstart
 
-Requirements: Linux x86-64 with AVX2/FMA (`g++` with C++17 and OpenMP) and Python 3.10+.
+Requirements: C++17 compiler (`g++` or `clang++`; auto-detects `AVX2+FMA` on x86-64, `NEON` on ARM64, and `-fopenmp`) and Python 3.10+.
 
 ```bash
 # 1. Install CPU & development dependencies
 pip install -r requirements-dev.txt
 
-# 2. Compile C++17 extension (-Wall -Wextra -Werror) and install editable package
+# 2. Compile C++17 extension (-Wall -Wextra -Werror) natively via setup.py and install package
 make install
 
-# 3. Run full quality gates (ruff lint/format + C++17 unit tests + pytest unit suite)
+# 3. Run full quality gates (ruff + mypy src tests + C++17 unit tests + pytest unit suite)
 make check
 ```
 
 ### Build Snapshot, Serve HTTP Sandbox & Run Benchmark
 
 ```bash
-# Persist 155k binary snapshot (.psidx) for <0.7s startups
+# Persist 155k binary snapshot (.psidx) for ~0.64s startups
 make snapshot
 
-# Start FastAPI server (/health, /stats, /metrics, /search, /batch_search, /read, /explain)
+# Start FastAPI server (/health, /stats, /metrics, /metrics/prometheus, /search, /batch_search, /read, /explain)
 make serve
 
 # Reproduce all benchmark tables above
@@ -138,18 +139,17 @@ make bench
 
 ### Python API (Unified In-Process & HTTP Client)
 
-`InProcessClient` and `HttpClient` expose the exact same `SearchEnvClient` interface. Switch between local zero-RTT execution and a shared remote search server via `server_url` in `configs/env.yaml`:
+`InProcessClient` and `HttpClient` expose the exact same context-managed `SearchEnvClient` interface, backed by PEP 561 type annotations (`py.typed` and `_core.pyi`). Switch between local zero-RTT execution and a shared remote search server via `server_url` in `configs/env.yaml`:
 
 ```python
 from prismsearch.config import EngineConfig, load_yaml_config
 from prismsearch.env import build_env_client
 
 cfg = load_yaml_config("configs/env.yaml", EngineConfig)
-client = build_env_client(cfg)  # InProcessClient if server_url == "", else HttpClient
-
-rsp = client.search("Shirley Temple Chief of Protocol", mode="bm25", top_k=5)
-for hit in rsp.hits:
-    print(hit.doc_id, hit.title, round(hit.score, 3), hit.snippet[:80])
+with build_env_client(cfg) as client:  # InProcessClient if server_url == "", else HttpClient
+    rsp = client.search("Shirley Temple Chief of Protocol", mode="bm25", top_k=5)
+    for hit in rsp.hits:
+        print(hit.doc_id, hit.title, round(hit.score, 3), hit.snippet[:80])
 ```
 
 ### CLI Reference
@@ -158,10 +158,10 @@ for hit in rsp.hits:
 | :--- | :--- |
 | `prismsearch build-index --config configs/env.yaml` | Build C++17 index (optional `--embeddings-npy`) and write `.psidx` snapshot |
 | `prismsearch embed-corpus --model intfloat/multilingual-e5-small` | Encode corpus JSONL to float16 `.npy` embeddings |
-| `prismsearch serve --config configs/env.yaml --port 8088` | Launch FastAPI rollout server with lifespan loading and `/metrics` |
+| `prismsearch serve --config configs/env.yaml --port 8088` | Launch FastAPI rollout server with tracing headers, `/metrics`, and `/metrics/prometheus` |
 | `prismsearch bench --config configs/env.yaml` | Run snapshot cold-start, throughput, and `rank-bm25` comparison |
-| `prismsearch eval --num-questions 100 --out-dir runs/eval_3act` | Resumable API evaluation (`--baseline-2act` for 2-action ablation) |
-| `prismsearch train-grpo --config configs/grpo_3act.yaml` | Run single-GPU LoRA-GRPO training |
+| `prismsearch eval --num-questions 100 --concurrency 8 --out-dir runs/eval_3act` | Concurrent, 429-resilient, resumable API evaluation with token usage accounting |
+| `prismsearch train-grpo --config configs/grpo_3act.yaml` | Run preemption-resumable single-GPU LoRA-GRPO training |
 | `prismsearch evolve --config configs/self_evolution.yaml` | Run Pass@G diagnosis, self-unlock RFT SFT, and active curriculum export |
 
 ## Configuration & Testing
@@ -169,15 +169,15 @@ for hit in rsp.hits:
 All YAML configs under `configs/` are validated against strict Pydantic v2 schemas (`extra="forbid"`), rejecting misspelled keys at startup:
 
 - `configs/env.yaml` — Corpus, `.psidx` snapshot, embedding, and summarization defaults
-- `configs/grpo_3act.yaml` — 3-action PrismSearch LoRA-GRPO training setup
+- `configs/grpo_3act.yaml` — 3-action PrismSearch LoRA-GRPO training setup (with periodic `dev_qa` validation and checkpoint resume)
 - `configs/grpo_2act_baseline.yaml` — 2-action baseline (`lambda_ev: 0.0`) for controlled ablation
 - `configs/self_evolution.yaml` — Pass@G stratification, self-unlock attempts, and masked RFT hyperparameters
 
-Run tests and linters:
+Run linters, static type checking, and tests:
 
 ```bash
-make check             # ruff check + ruff format --check + C++17 unit tests + pytest tests/unit
-make test-integration  # FastAPI HTTP parity + full 155k snapshot E2E suite
+make check             # ruff check/format + mypy src tests + C++17 unit tests + pytest tests/unit
+make test-integration  # FastAPI HTTP parity/Prometheus/bounds + full 155k snapshot E2E suite
 make test-all          # Complete C++ + unit + integration suite
 ```
 
@@ -187,36 +187,39 @@ make test-all          # Complete C++ + unit + integration suite
 prismsearch/
 ├── configs/                    # Strict Pydantic-validated YAML experiment configs
 ├── docs/gpu_training.md        # Single-GPU RTX 4090 / A100 training guide
+├── setup.py                    # Cross-platform pybind11 C++17 extension build script
 ├── src/prismsearch/
+│   ├── py.typed                # PEP 561 static typing marker
 │   ├── cli.py                  # Unified `prismsearch` CLI
-│   ├── config.py               # Pydantic v2 strict configuration schemas
+│   ├── config.py               # Generic Pydantic v2 configuration loader & schemas
 │   ├── engine/                 # Clean-room C++17 engine (0 warnings under -Werror)
-│   │   ├── tokenizer.hpp       # Bilingual EN+CJK tokenizer, UTF-8 safe prefix, FilterSpec, CRC32
+│   │   ├── _core.pyi           # Complete static type stubs for C++ pybind11 bindings
+│   │   ├── tokenizer.hpp       # Zero-alloc EN+CJK string_view tokenizer, UTF-8 prefix, constexpr CRC32
 │   │   ├── posting_codec.hpp   # Adaptive D-gap LEB128, SIMD-BP128, 64-bit Bitmap codecs
-│   │   ├── simd_vector.hpp     # AVX2+FMA algebraic-folded uint8 dot product & IVF clustering
+│   │   ├── simd_vector.hpp     # AVX2+FMA / ARM NEON / scalar algebraic-folded uint8 dot & IVF
 │   │   ├── summarizer.hpp      # Zero-allocation query-biased extractive summarizer
 │   │   ├── explain.hpp         # Offline 5-stage failure attribution (E1..E5)
-│   │   ├── search_env.hpp      # SearchEngine orchestrator & CRC32 .psidx snapshot I/O
+│   │   ├── search_env.hpp      # Columnar filter metadata, scoped OpenMP batching & .psidx v2 I/O
 │   │   └── bindings.cpp        # GIL-releasing pybind11 module (`prismsearch.engine._core`)
-│   ├── env/                    # SearchEnvClient (InProcess / Http) & FastAPI server (/metrics)
+│   ├── env/                    # SearchEnvClient (InProcess / Http) & FastAPI server (/metrics/prometheus)
 │   ├── data/                   # HotpotQA + Chinese OOD dataset builder & bilingual embedder
-│   ├── rlvr/                   # XML protocol, gated reward, cumulative-prefix masking, rollout, GRPO
+│   ├── rlvr/                   # XML protocol, gated reward, masking, objectives, rollout, resumable GRPO
 │   ├── evolution/              # Pass@G stratification, dual anti-leakage guard, RFT pipeline
-│   ├── eval/                   # Throughput benchmark & resumable API evaluation harness
+│   ├── eval/                   # Throughput benchmark & concurrent resumable API evaluation harness
 │   └── utils/                  # Structured logging, seeding, run manifests, atomic JSONL
 └── tests/
-    ├── cpp/test_engine.cpp     # Standalone C++17 unit tests
-    ├── unit/                   # 17 unit tests (config, engine, masking, protocol, rewards, curriculum)
-    └── integration/            # HTTP client/server parity & 155k-passage E2E tests
+    ├── cpp/test_engine.cpp     # Standalone C++17 unit & concurrency tests
+    ├── unit/                   # 21 unit tests (config, engine, GRPO math, masking, concurrency, protocol, rewards)
+    └── integration/            # HTTP server parity/observability & 155k-passage E2E tests
 ```
 
 ## Implementation Status & Roadmap
 
-- [x] Standalone C++17 engine (`D-gap` / `SIMD-BP128` / `Bitmap`, AVX2 `uint8` Filtered ANN, extractive summarizer, CRC32 `.psidx` snapshots, `-Wall -Wextra -Werror` clean)
+- [x] Cross-platform C++17 engine (`D-gap` / `SIMD-BP128` / `Bitmap`, `AVX2+FMA` & `ARM NEON` `uint8` Filtered ANN, columnar filter postings, zero-alloc summarizer, CRC32 `.psidx` v2 snapshots, `-Wall -Wextra -Werror` clean)
+- [x] Native `pip install -e .` compilation (`setup.py`), PEP 561 stubs (`_core.pyi`), and zero-error `mypy src tests` static typing across 38 files
 - [x] Offline 5-stage attribution (`E1`–`E5` including Hop-1 bridge-entity truncation & hybrid replay)
 - [x] Strict 3-action & 2-action XML protocol, smooth-gated verifiable reward, and dual anti-leakage RFT filter
-- [x] Unified `InProcessClient` / `HttpClient`, FastAPI lifespan server with `/metrics`, YAML configs, CI, and full unit/integration tests
-- [x] Single-GPU LoRA-GRPO and self-evolution training pipelines implemented and unit-tested (masking, truncation, curriculum)
+- [x] Concurrent 429-resilient evaluation harness, FastAPI tracing & `/metrics/prometheus`, fused cross-entropy logprobs, and preemption-resumable LoRA-GRPO trainer
 - [ ] Empirical GPU training curves on `Qwen2.5-3B-Instruct` with `multilingual-e5-small` corpus embeddings (see [docs/gpu_training.md](docs/gpu_training.md))
 - [ ] Multi-dataset evaluation expansion (2WikiMultiHopQA, MuSiQue)
 

@@ -51,6 +51,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--num-questions", type=int, default=100)
     p_ev.add_argument("--max-turns", type=int, default=5)
     p_ev.add_argument("--temperature", type=float, default=0.2)
+    p_ev.add_argument("--concurrency", type=int, default=4, help="Concurrent evaluation worker threads")
     p_ev.add_argument("--baseline-2act", action="store_true")
 
     p_tr = sub.add_parser("train-grpo", help="Train a LoRA policy with multi-turn GRPO")
@@ -118,27 +119,28 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_turns=args.max_turns,
             temperature=args.temperature,
             two_action_baseline=args.baseline_2act,
+            concurrency=args.concurrency,
         )
 
     elif args.command == "train-grpo":
         from prismsearch.rlvr.grpo import run_grpo_training
 
-        cfg = load_yaml_config(
+        train_cfg = load_yaml_config(
             args.config,
             GRPOTrainConfig,
             overrides={"max_samples": args.max_samples, "output_dir": args.output_dir},
         )
-        run_grpo_training(cfg)
+        run_grpo_training(train_cfg)
 
     elif args.command == "evolve":
         from prismsearch.evolution.pipeline import run_self_evolution
 
-        cfg = load_yaml_config(
+        evo_cfg = load_yaml_config(
             args.config,
             SelfEvolutionConfig,
             overrides={"max_samples": args.max_samples},
         )
-        run_self_evolution(cfg)
+        run_self_evolution(evo_cfg)
 
 
 if __name__ == "__main__":

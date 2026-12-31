@@ -6,6 +6,7 @@ import json
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from types import TracebackType
 from typing import Any
 
 import httpx
@@ -57,7 +58,21 @@ class ExplainResultDTO:
 
 
 class SearchEnvClient(ABC):
-    """Unified search environment interface for rollouts, evaluation, and training."""
+    """Unified search environment interface supporting `with` context management."""
+
+    def close(self) -> None:  # noqa: B027
+        """Release underlying network resources if any."""
+
+    def __enter__(self) -> SearchEnvClient:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     @abstractmethod
     def search(
@@ -102,7 +117,7 @@ class SearchEnvClient(ABC):
     def stats(self) -> dict[str, Any]: ...
 
 
-def _from_cpp_search(rsp: Any) -> SearchResponseDTO:
+def _from_cpp_search(rsp: _core.SearchResponse) -> SearchResponseDTO:
     return SearchResponseDTO(
         hits=[
             SearchHitDTO(
@@ -138,14 +153,18 @@ class InProcessClient(SearchEnvClient):
         has_ext_emb = bool(emb_path and emb_path.exists())
 
         if snap_path and snap_path.exists() and not has_ext_emb:
-            engine.load_index(str(snap_path))
-            logger.info(
-                "Loaded snapshot %s (%d docs) in %.3fs",
-                snap_path.name,
-                engine.num_docs(),
-                time.perf_counter() - t0,
-            )
-            return cls(engine)
+            try:
+                engine.load_index(str(snap_path))
+                logger.info(
+                    "Loaded snapshot %s (%d docs) in %.3fs",
+                    snap_path.name,
+                    engine.num_docs(),
+                    time.perf_counter() - t0,
+                )
+                return cls(engine)
+            except RuntimeError as exc:
+                logger.warning("Rebuilding index after snapshot load mismatch (%s)", exc)
+                engine = _core.SearchEngine(vec_dim=cfg.vec_dim, ivf_nlist=cfg.ivf_nlist)
 
         corpus_path = resolve_path(cfg.corpus_path)
         with corpus_path.open("r", encoding="utf-8") as fh:
@@ -294,19 +313,19 @@ class InProcessClient(SearchEnvClient):
 
 
 class HttpClient(SearchEnvClient):
-    """Remote HTTP client with connection pooling and exponential backoff retries."""
+    """Remote HTTP client with connection pooling, context management, and backoff retries."""
 
     def __init__(
         self,
         base_url: str,
         timeout_s: float = 30.0,
         max_retries: int = 3,
-        http_client: httpx.Client | None = None,
+        http_client: Any | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.max_retries = max_retries
         self._owns_client = http_client is None
-        self._client = http_client or httpx.Client(base_url=self.base_url, timeout=timeout_s)
+        self._client: Any = http_client or httpx.Client(base_url=self.base_url, timeout=timeout_s)
 
     def close(self) -> None:
         if self._owns_client:
@@ -318,7 +337,8 @@ class HttpClient(SearchEnvClient):
             try:
                 resp = self._client.request(method, path, json=payload)
                 resp.raise_for_status()
-                return resp.json()
+                data: dict[str, Any] = resp.json()
+                return data
             except Exception as exc:
                 last_err = exc
                 if attempt + 1 < self.max_retries:

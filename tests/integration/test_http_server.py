@@ -1,4 +1,4 @@
-"""Integration tests for FastAPI lifespan, /metrics, and InProcess vs HttpClient parity."""
+"""Integration tests for FastAPI lifespan, bounds, tracing headers, /metrics, and client parity."""
 
 from __future__ import annotations
 
@@ -10,11 +10,12 @@ from prismsearch.env.server import create_app
 
 def test_http_server_and_client_parity(mini_env_client: InProcessClient) -> None:
     app = create_app(preloaded_client=mini_env_client)
-    with TestClient(app) as tc:
-        assert tc.get("/health").json() == {"status": "ok", "docs": 4}
+    with TestClient(app) as tc, HttpClient(base_url="http://testserver", http_client=tc) as http_client:
+        health_rsp = tc.get("/health", headers={"X-Request-ID": "req-check-01"})
+        assert health_rsp.json() == {"status": "ok", "docs": 4}
+        assert health_rsp.headers["X-Request-ID"] == "req-check-01"
+        assert float(health_rsp.headers["X-Process-Time-Ms"]) >= 0.0
         assert tc.get("/stats").json()["doc_count"] == 4
-
-        http_client = HttpClient(base_url="http://testserver", http_client=tc)
 
         s_local = mini_env_client.search(
             "人工智能全球治理上海宣言", mode="hybrid", filter_expr="year>=2024", top_k=3
@@ -48,7 +49,17 @@ def test_http_server_and_client_parity(mini_env_client: InProcessClient) -> None
         )
         assert exp.root_cause == "E2_FILTER_CUT"
 
+        # Request validation bounds
+        assert tc.post("/batch_search", json={"queries": []}).status_code == 422
+        assert tc.post("/search", json={"query": ""}).status_code == 422
+
         metrics = tc.get("/metrics").json()
         assert metrics["request_counts"]["search"] >= 3
         assert metrics["engine"]["doc_count"] == 4
         assert metrics["search_latency_ms"]["p50"] >= 0.0
+
+        prom_rsp = tc.get("/metrics/prometheus")
+        assert prom_rsp.status_code == 200
+        assert "prismsearch_doc_count 4" in prom_rsp.text
+        assert "prismsearch_requests_total" in prom_rsp.text
+        assert "prismsearch_route_hits_total" in prom_rsp.text

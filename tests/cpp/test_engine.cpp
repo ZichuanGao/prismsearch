@@ -5,6 +5,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "search_env.hpp"
@@ -63,13 +64,13 @@ static void TestUint8DotParity() {
     q[i] = dist(rng);
     d[i] = dist(rng);
   }
-  float qn = std::sqrt(DotFP32AVX2(q.data(), q.data(), D));
-  float dn = std::sqrt(DotFP32AVX2(d.data(), d.data(), D));
+  float qn = std::sqrt(DotFP32SIMD(q.data(), q.data(), D));
+  float dn = std::sqrt(DotFP32SIMD(d.data(), d.data(), D));
   for (size_t i = 0; i < D; ++i) {
     q[i] /= qn;
     d[i] /= dn;
   }
-  float exact = DotFP32AVX2(q.data(), d.data(), D);
+  float exact = DotFP32SIMD(q.data(), d.data(), D);
 
   std::vector<uint8_t> d_u8(D);
   QuantizeFP32ToUint8(d.data(), d_u8.data(), D);
@@ -79,16 +80,23 @@ static void TestUint8DotParity() {
     q_scaled[i] = q[i] * (2.0f / 255.0f);
     q_bias += q[i];
   }
-  float approx = DotUint8AVX2(q_scaled.data(), q_bias, d_u8.data(), D);
+  float approx = DotUint8SIMD(q_scaled.data(), q_bias, d_u8.data(), D);
   float err = std::fabs(exact - approx);
   assert(err < 0.03f);
-  std::cout << "  ok | avx2_uint8_dot (384d abs_err=" << err << ")\n";
+  std::cout << "  ok | simd_uint8_dot (384d abs_err=" << err << ")\n";
 }
 
 static void TestUtf8SummarizerAndFilter() {
   std::string zh = "人工智能大模型与搜索引擎架构深度融合实践";
   std::string cut = SafeUtf8Prefix(zh, 10);
-  assert(cut.size() == 9 && cut == "人工智");
+  std::string_view cut_view = SafeUtf8PrefixView(zh, 10);
+  assert(cut.size() == 9 && cut == "人工智" && cut_view == "人工智");
+
+  std::string mixed = "Shirley Temple 2024世界人工智能大会";
+  auto toks_alloc = TokenizeBilingual(mixed);
+  std::vector<std::string> toks_view;
+  TokenizeBilingualView(mixed, [&](std::string_view sv) { toks_view.emplace_back(sv); });
+  assert(toks_alloc == toks_view && !toks_view.empty());
 
   FilterSpec fs = ParseFilter("year>=2023; year<=2025; type=Tech");
   assert(fs.active && fs.min_year == 2023 && fs.max_year == 2025 && fs.category == "tech");
@@ -100,14 +108,67 @@ static void TestUtf8SummarizerAndFilter() {
       "Third sentence discusses unrelated weather.";
   std::string snippet = sum.Summarize(text, {"shirley", "temple", "protocol"}, {0.4f, 0.4f, 0.2f});
   assert(snippet.find("Chief of Protocol") != std::string::npos);
-  std::cout << "  ok | utf8_summarizer_and_filter\n";
+  std::cout << "  ok | utf8_zero_alloc_summarizer_and_filter\n";
+}
+
+static void TestColumnarFilterAndConcurrentBatch() {
+  SearchEngine env(64, 4);
+  env.AddDocument("D1", "Shirley Temple", "Shirley Temple served as Chief of Protocol of the United States.", 1976,
+                  "person");
+  env.AddDocument("D2", "Kiss and Tell", "Kiss and Tell is a 1945 comedy film starring Shirley Temple.", 1945,
+                  "film");
+  env.AddDocument("ZH1", "2024世界人工智能大会", "2024年7月世界人工智能大会在上海世博中心举办，发布了上海宣言。", 2024,
+                  "event");
+  env.AddDocument("ZH2", "2023世界人工智能大会", "2023年7月世界人工智能大会在上海世博中心举办。", 2023, "event");
+  env.BuildIndex(true);
+
+  auto empty_cat = env.Search("世界人工智能大会", "bm25", "type=nonexistent_category", 5);
+  assert(empty_cat.hits.empty() && empty_cat.candidates_scored == 0);
+
+  auto filtered = env.Search("世界人工智能大会", "bm25", "year>=2024;type=event", 5);
+  assert(filtered.hits.size() == 1 && filtered.hits[0].doc_id == "ZH1");
+
+  std::vector<std::string> queries = {"Shirley Temple", "世界人工智能大会", "Kiss and Tell", "上海宣言"};
+  std::vector<std::string> modes = {"bm25", "hybrid", "bm25", "hybrid"};
+  std::vector<std::string> filters = {"", "type=event", "year<=1950", "year>=2024"};
+
+  auto ref = env.BatchSearch(queries, modes, filters, 3, 2, 45, true, 1);
+  assert(ref.size() == 4 && !ref[0].hits.empty() && !ref[1].hits.empty());
+
+  std::vector<SearchResponse> res_t1, res_t2;
+  std::thread worker1([&]() {
+    for (int iter = 0; iter < 16; ++iter) {
+      res_t1 = env.BatchSearch(queries, modes, filters, 3, 2, 45, true, 1);
+    }
+  });
+  std::thread worker2([&]() {
+    for (int iter = 0; iter < 16; ++iter) {
+      res_t2 = env.BatchSearch(queries, modes, filters, 3, 2, 45, true, 2);
+    }
+  });
+  worker1.join();
+  worker2.join();
+
+  assert(res_t1.size() == ref.size() && res_t2.size() == ref.size());
+  for (size_t i = 0; i < ref.size(); ++i) {
+    assert(res_t1[i].hits.size() == ref[i].hits.size());
+    assert(res_t2[i].hits.size() == ref[i].hits.size());
+    for (size_t j = 0; j < ref[i].hits.size(); ++j) {
+      assert(res_t1[i].hits[j].doc_id == ref[i].hits[j].doc_id);
+      assert(res_t2[i].hits[j].doc_id == ref[i].hits[j].doc_id);
+    }
+  }
+  std::cout << "  ok | columnar_filter_and_concurrent_batch\n";
 }
 
 static void TestSnapshotRoundTripAndCrc() {
   SearchEngine env1(128, 8);
-  env1.AddDocument("D1", "Shirley Temple", "Shirley Temple served as Chief of Protocol of the United States.", 1976, "person");
-  env1.AddDocument("D2", "Kiss and Tell", "Kiss and Tell is a 1945 comedy film starring Shirley Temple as Corliss Archer.", 1945, "film");
-  env1.AddDocument("ZH1", "2024世界人工智能大会", "2024年7月世界人工智能大会在上海世博中心举办，发布了上海宣言。", 2024, "event");
+  env1.AddDocument("D1", "Shirley Temple", "Shirley Temple served as Chief of Protocol of the United States.", 1976,
+                   "person");
+  env1.AddDocument("D2", "Kiss and Tell",
+                   "Kiss and Tell is a 1945 comedy film starring Shirley Temple as Corliss Archer.", 1945, "film");
+  env1.AddDocument("ZH1", "2024世界人工智能大会", "2024年7月世界人工智能大会在上海世博中心举办，发布了上海宣言。", 2024,
+                   "event");
   env1.BuildIndex(true);
 
   const std::string snap = "/tmp/test_prismsearch_unit.psidx";
@@ -127,6 +188,9 @@ static void TestSnapshotRoundTripAndCrc() {
     assert(std::fabs(r1.hits[i].score - r2.hits[i].score) < 1e-6f);
   }
 
+  auto f_reloaded = env2.Search("世界人工智能大会", "bm25", "type=event;year>=2024", 3);
+  assert(f_reloaded.hits.size() == 1 && f_reloaded.hits[0].doc_id == "ZH1");
+
   {
     std::fstream fs(snap, std::ios::binary | std::ios::in | std::ios::out);
     fs.seekp(20);
@@ -142,13 +206,14 @@ static void TestSnapshotRoundTripAndCrc() {
   }
   std::remove(snap.c_str());
   assert(caught);
-  std::cout << "  ok | binary_snapshot_crc32\n";
+  std::cout << "  ok | binary_snapshot_v2_crc32\n";
 }
 
 int main() {
   TestPostingCodecs();
   TestUint8DotParity();
   TestUtf8SummarizerAndFilter();
+  TestColumnarFilterAndConcurrentBatch();
   TestSnapshotRoundTripAndCrc();
   return 0;
 }

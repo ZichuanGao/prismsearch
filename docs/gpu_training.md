@@ -37,7 +37,9 @@ prismsearch build-index \
 
 Update `engine.embeddings_npy` in your YAML config (or pass a copy of `configs/grpo_3act.yaml`) to point to `data/processed/corpus_emb_e5_small.npy`.
 
-## 3. Multi-Turn LoRA-GRPO (Baseline vs 3-Action)
+## 3. Multi-Turn LoRA-GRPO (Resumable & Validated)
+
+Token log-probabilities use fused `-F.cross_entropy` rather than full-vocabulary `log_softmax`, saving ~1.8 GB of activation VRAM on `Qwen2.5` (`V = 152,064`). Checkpoints write `trainer_state.json` and `optimizer.pt` atomically so interrupted spot-GPU runs automatically resume from the last completed step when `resume: true` (the default in `configs/grpo_*.yaml`), while periodic `eval_every` validation saves the highest-EM adapter to `<output_dir>/best_lora`.
 
 ```bash
 # 2-action Search-R1 style baseline (lambda_ev = 0.0)

@@ -1,6 +1,10 @@
 #pragma once
 
+#if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -10,11 +14,14 @@
 
 namespace prismsearch {
 
-// AVX2+FMA uint8 inner product with linear dequantization folded into the query vector.
-inline float DotUint8AVX2(const float* q_scaled, float q_bias, const uint8_t* doc_u8, size_t dim) {
+// Cross-platform SIMD uint8 inner product with linear dequantization folded into query terms.
+inline float DotUint8SIMD(const float* q_scaled, float q_bias, const uint8_t* doc_u8, size_t dim) {
+  size_t i = 0;
+  float res = 0.0f;
+
+#if defined(__AVX2__) && defined(__FMA__)
   __m256 s0 = _mm256_setzero_ps();
   __m256 s1 = _mm256_setzero_ps();
-  size_t i = 0;
   for (; i + 16 <= dim; i += 16) {
     __m128i u8_16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(doc_u8 + i));
     __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(u8_16));
@@ -33,15 +40,45 @@ inline float DotUint8AVX2(const float* q_scaled, float q_bias, const uint8_t* do
   __m128 s = _mm_add_ps(lo, hi);
   s = _mm_hadd_ps(s, s);
   s = _mm_hadd_ps(s, s);
-  float res = _mm_cvtss_f32(s);
+  res = _mm_cvtss_f32(s);
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+  float32x4_t s0 = vdupq_n_f32(0.0f);
+  float32x4_t s1 = vdupq_n_f32(0.0f);
+  for (; i + 8 <= dim; i += 8) {
+    uint8x8_t u8 = vld1_u8(doc_u8 + i);
+    uint16x8_t u16 = vmovl_u8(u8);
+    float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16)));
+    float32x4_t f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16)));
+    s0 = vfmaq_f32(s0, vld1q_f32(q_scaled + i), f0);
+    s1 = vfmaq_f32(s1, vld1q_f32(q_scaled + i + 4), f1);
+  }
+  res = vaddvq_f32(vaddq_f32(s0, s1));
+#else
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (; i + 4 <= dim; i += 4) {
+    a0 += q_scaled[i] * static_cast<float>(doc_u8[i]);
+    a1 += q_scaled[i + 1] * static_cast<float>(doc_u8[i + 1]);
+    a2 += q_scaled[i + 2] * static_cast<float>(doc_u8[i + 2]);
+    a3 += q_scaled[i + 3] * static_cast<float>(doc_u8[i + 3]);
+  }
+  res = (a0 + a1) + (a2 + a3);
+#endif
+
   for (; i < dim; ++i) res += q_scaled[i] * static_cast<float>(doc_u8[i]);
   return res - q_bias;
 }
 
-inline float DotFP32AVX2(const float* a, const float* b, size_t dim) {
+inline float DotUint8AVX2(const float* q_scaled, float q_bias, const uint8_t* doc_u8, size_t dim) {
+  return DotUint8SIMD(q_scaled, q_bias, doc_u8, dim);
+}
+
+inline float DotFP32SIMD(const float* a, const float* b, size_t dim) {
+  size_t i = 0;
+  float res = 0.0f;
+
+#if defined(__AVX2__) && defined(__FMA__)
   __m256 s0 = _mm256_setzero_ps();
   __m256 s1 = _mm256_setzero_ps();
-  size_t i = 0;
   for (; i + 16 <= dim; i += 16) {
     s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
     s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), s1);
@@ -55,9 +92,32 @@ inline float DotFP32AVX2(const float* a, const float* b, size_t dim) {
   __m128 s = _mm_add_ps(lo, hi);
   s = _mm_hadd_ps(s, s);
   s = _mm_hadd_ps(s, s);
-  float res = _mm_cvtss_f32(s);
+  res = _mm_cvtss_f32(s);
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+  float32x4_t s0 = vdupq_n_f32(0.0f);
+  float32x4_t s1 = vdupq_n_f32(0.0f);
+  for (; i + 8 <= dim; i += 8) {
+    s0 = vfmaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i));
+    s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+  }
+  res = vaddvq_f32(vaddq_f32(s0, s1));
+#else
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (; i + 4 <= dim; i += 4) {
+    a0 += a[i] * b[i];
+    a1 += a[i + 1] * b[i + 1];
+    a2 += a[i + 2] * b[i + 2];
+    a3 += a[i + 3] * b[i + 3];
+  }
+  res = (a0 + a1) + (a2 + a3);
+#endif
+
   for (; i < dim; ++i) res += a[i] * b[i];
   return res;
+}
+
+inline float DotFP32AVX2(const float* a, const float* b, size_t dim) {
+  return DotFP32SIMD(a, b, dim);
 }
 
 inline void QuantizeFP32ToUint8(const float* fp, uint8_t* u8, size_t dim) {
@@ -110,7 +170,7 @@ inline void BuildIvfClustersUint8(const std::vector<uint8_t>& vec_u8, size_t n_d
       uint32_t bc = 0;
       const uint8_t* dv = &vec_u8[i * vec_dim];
       for (size_t c = 0; c < nl; ++c) {
-        float s = DotUint8AVX2(&c_scaled[c * vec_dim], c_bias[c], dv, vec_dim);
+        float s = DotUint8SIMD(&c_scaled[c * vec_dim], c_bias[c], dv, vec_dim);
         if (s > best) {
           best = s;
           bc = static_cast<uint32_t>(c);
@@ -124,7 +184,7 @@ inline void BuildIvfClustersUint8(const std::vector<uint8_t>& vec_u8, size_t n_d
     }
     for (size_t c = 0; c < nl; ++c) {
       if (cnt[c] > 0) {
-        float norm = std::sqrt(DotFP32AVX2(&new_c[c * vec_dim], &new_c[c * vec_dim], vec_dim));
+        float norm = std::sqrt(DotFP32SIMD(&new_c[c * vec_dim], &new_c[c * vec_dim], vec_dim));
         if (norm > 1e-8f) {
           for (size_t j = 0; j < vec_dim; ++j) {
             centroids[c * vec_dim + j] = new_c[c * vec_dim + j] / norm;

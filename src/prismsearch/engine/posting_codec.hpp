@@ -1,6 +1,8 @@
 #pragma once
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
 #include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -37,7 +39,6 @@ inline uint8_t BitWidth32(uint32_t v) {
   return (v == 0) ? 0 : static_cast<uint8_t>(32 - __builtin_clz(v));
 }
 
-// Packs 128 32-bit values at fixed bit width b into 16 * b bytes (LSB-first bit stream).
 inline void Pack128(const uint32_t* in, uint8_t b, uint8_t* out) {
   if (b == 0) return;
   const size_t nbytes = static_cast<size_t>(b) * 16;
@@ -64,7 +65,6 @@ inline void Pack128(const uint32_t* in, uint8_t b, uint8_t* out) {
   }
 }
 
-// Unpacks 128 32-bit deltas at bit width b and applies SSE2 vectorized prefix sum.
 inline void Unpack128AndPrefixSum(const uint8_t* in, uint8_t b, uint32_t prev_doc, uint32_t* out) {
   if (b == 0) {
     std::fill(out, out + 128, prev_doc);
@@ -89,7 +89,7 @@ inline void Unpack128AndPrefixSum(const uint8_t* in, uint8_t b, uint32_t prev_do
     }
   }
 
-  // Vectorized 4-lane SSE2 prefix sum (Hillis-Steele scan) over the 128 deltas.
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
   __m128i carry = _mm_set1_epi32(static_cast<int>(prev_doc));
   for (int i = 0; i < 128; i += 4) {
     __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(out + i));
@@ -99,11 +99,17 @@ inline void Unpack128AndPrefixSum(const uint8_t* in, uint8_t b, uint32_t prev_do
     _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), v);
     carry = _mm_shuffle_epi32(v, _MM_SHUFFLE(3, 3, 3, 3));
   }
+#else
+  uint32_t acc = prev_doc;
+  for (int i = 0; i < 128; ++i) {
+    acc += out[i];
+    out[i] = acc;
+  }
+#endif
 }
 
 }  // namespace detail
 
-// Adaptive compressed posting list selecting between D-gap varint, SIMD-BP128, and 64-bit Bitmap.
 struct CompressedPosting {
   CodecType codec = CodecType::kSingle;
   uint32_t first_doc = 0;
@@ -170,15 +176,12 @@ struct CompressedPosting {
       cnt_bitmap++;
     } else {
       codec = CodecType::kSimdBp128;
-      // Format: [num_blocks:u32] then per block: [max_doc:u32][bit_width:u8][16*b packed bytes],
-      // followed by LEB128 varint tail for remaining (< 128) doc IDs after first_doc.
       const uint32_t rem_count = doc_count - 1;
       const uint32_t nblocks = rem_count / 128;
       enc_tmp.resize(4);
       std::memcpy(enc_tmp.data(), &nblocks, 4);
 
       uint32_t deltas[128];
-      std::vector<uint8_t> block_buf;
       size_t idx = 1;
       for (uint32_t blk = 0; blk < nblocks; ++blk) {
         uint32_t max_delta = 0;

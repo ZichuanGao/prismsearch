@@ -1,8 +1,11 @@
-"""Multi-turn rollout execution and OpenAI-compatible policy client."""
+"""Multi-turn rollout execution and resilient OpenAI-compatible policy client."""
 
 from __future__ import annotations
 
 import os
+import random
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +24,8 @@ from prismsearch.rlvr.protocol import (
     truncate_at_earliest_action_tag,
 )
 from prismsearch.rlvr.rewards import RewardBreakdown, compute_verifiable_reward
+
+RETRYABLE_HTTP_STATUS = {408, 409, 429, 500, 502, 503, 504}
 
 
 @dataclass
@@ -41,7 +46,7 @@ class RolloutRecord:
 
 
 class OpenAICompatiblePolicy:
-    """OpenAI-compatible chat completions client for remote APIs or local vLLM."""
+    """Thread-safe OpenAI-compatible client with 429/5xx backoff retries and token usage tracking."""
 
     def __init__(
         self,
@@ -51,6 +56,9 @@ class OpenAICompatiblePolicy:
         temperature: float = 0.7,
         max_tokens: int = 512,
         timeout_s: float = 60.0,
+        max_retries: int = 4,
+        base_backoff_s: float = 0.5,
+        http_client: httpx.Client | None = None,
     ) -> None:
         self.model = model or os.environ.get("MODEL_NAME", "deepseek-chat")
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
@@ -59,16 +67,49 @@ class OpenAICompatiblePolicy:
         )
         self.temperature = temperature
         self.max_tokens = max_tokens
-        if not self.api_key:
+        self.max_retries = max(1, max_retries)
+        self.base_backoff_s = base_backoff_s
+        if not self.api_key and http_client is None:
             raise ValueError("OPENAI_API_KEY environment variable is required")
-        self._client = httpx.Client(
+
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.Client(
             base_url=self.base_url,
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
             timeout=timeout_s,
         )
+        self._lock = threading.Lock()
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.api_calls = 0
+        self.retries = 0
 
     def close(self) -> None:
-        self._client.close()
+        if self._owns_client:
+            self._client.close()
+
+    def usage_snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "api_calls": self.api_calls,
+                "retries": self.retries,
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+                "total_tokens": self.prompt_tokens + self.completion_tokens,
+            }
+
+    def _sleep_backoff(self, attempt: int, retry_after_hdr: str | None = None) -> None:
+        with self._lock:
+            self.retries += 1
+        if retry_after_hdr is not None:
+            try:
+                wait = max(0.0, min(30.0, float(retry_after_hdr)))
+                time.sleep(wait)
+                return
+            except ValueError:
+                pass
+        jitter = random.uniform(0.8, 1.2)
+        time.sleep(min(20.0, self.base_backoff_s * (2**attempt) * jitter))
 
     def __call__(self, messages: list[dict[str, str]], turn_idx: int, qa_meta: dict[str, Any]) -> str:
         payload = {
@@ -78,13 +119,37 @@ class OpenAICompatiblePolicy:
             "max_tokens": self.max_tokens,
             "stop": ["</search>", "</read>", "</answer>"],
         }
-        resp = self._client.post("/chat/completions", json=payload)
-        resp.raise_for_status()
-        text = resp.json()["choices"][0]["message"]["content"]
-        for tag in ("search", "read", "answer"):
-            if f"<{tag}" in text and f"</{tag}>" not in text:
-                text += f"</{tag}>"
-        return truncate_at_earliest_action_tag(text)
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                resp = self._client.post("/chat/completions", json=payload)
+                if resp.status_code in RETRYABLE_HTTP_STATUS and attempt + 1 < self.max_retries:
+                    self._sleep_backoff(attempt, resp.headers.get("Retry-After"))
+                    continue
+                resp.raise_for_status()
+                body = resp.json()
+                usage = body.get("usage") or {}
+                with self._lock:
+                    self.api_calls += 1
+                    self.prompt_tokens += int(usage.get("prompt_tokens", 0))
+                    self.completion_tokens += int(usage.get("completion_tokens", 0))
+                text = str(body["choices"][0]["message"]["content"])
+                for tag in ("search", "read", "answer"):
+                    if f"<{tag}" in text and f"</{tag}>" not in text:
+                        text += f"</{tag}>"
+                return truncate_at_earliest_action_tag(text)
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                last_err = exc
+                if (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code not in RETRYABLE_HTTP_STATUS
+                ):
+                    raise
+                if attempt + 1 < self.max_retries:
+                    self._sleep_backoff(attempt)
+                    continue
+                break
+        raise RuntimeError(f"Chat completion failed after {self.max_retries} attempts") from last_err
 
 
 def finalize_rollout_record(

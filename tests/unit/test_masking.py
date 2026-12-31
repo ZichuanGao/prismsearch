@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from prismsearch.rlvr.masking import build_masked_trajectory_tensors
 
 
-def test_chatml_observation_masking_alignment(mock_qwen_tokenizer) -> None:
+def test_chatml_observation_masking_alignment(mock_qwen_tokenizer: Any) -> None:
     convo = [
         {"role": "system", "content": "SYS_PROMPT"},
         {"role": "user", "content": "Question: Who directed X?"},

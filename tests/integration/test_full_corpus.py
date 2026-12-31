@@ -5,7 +5,9 @@ from __future__ import annotations
 import dataclasses
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -38,7 +40,7 @@ def test_155k_snapshot_zh_ood_and_self_evolution(tmp_path: Path) -> None:
         json.loads(line)
         for line in resolve_path("data/processed/zh_ood_qa.jsonl").open("r", encoding="utf-8")
     ]
-    zh_scripts = {
+    zh_scripts: dict[str, list[str]] = {
         "zh_01": [
             '<think>查2024上海宣言场馆。</think><search mode="bm25" filter="year>=2024">人工智能全球治理上海宣言 世博中心</search>',
             '<think>查上海世博中心行政区。</think><search mode="bm25">上海世博中心 行政区</search>',
@@ -63,9 +65,16 @@ def test_155k_snapshot_zh_ood_and_self_evolution(tmp_path: Path) -> None:
     }
     for item in zh_qa:
         sc = zh_scripts[item["id"]]
-        rec = run_multi_turn_rollout(
-            client, item, lambda _m, t, _qa, s=sc: s[min(t, len(s) - 1)], max_turns=5
-        )
+
+        def _zh_pol(
+            _m: list[dict[str, str]],
+            t: int,
+            _qa: dict[str, Any],
+            s: list[str] = sc,
+        ) -> str:
+            return s[min(t, len(s) - 1)]
+
+        rec = run_multi_turn_rollout(client, item, _zh_pol, max_turns=5)
         assert rec.reward is not None and rec.reward.em == 1.0 and rec.reward.r_ev == 1.0
 
     dev_qa = [
@@ -76,7 +85,7 @@ def test_155k_snapshot_zh_ood_and_self_evolution(tmp_path: Path) -> None:
         for gid, title in zip(item["gold_doc_ids"], item.get("gold_titles", []), strict=False):
             doc_titles[gid] = title
 
-    grouped: dict[str, list[dict]] = {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
     for qi, item in enumerate(dev_qa):
         qid = item["id"]
         gids = item["gold_doc_ids"]
@@ -86,8 +95,13 @@ def test_155k_snapshot_zh_ood_and_self_evolution(tmp_path: Path) -> None:
         for g_idx in range(8):
             ok = (g_idx < 7) if bucket < 2 else ((g_idx < (1 + qi % 4)) if bucket < 7 else False)
 
-            def _make_pol(succeed: bool, ts: list[str], gs: list[str], ans: str):
-                def _pol(_m, turn, _qa):
+            def _make_pol(
+                succeed: bool,
+                ts: list[str],
+                gs: list[str],
+                ans: str,
+            ) -> Callable[[list[dict[str, str]], int, dict[str, Any]], str]:
+                def _pol(_m: list[dict[str, str]], turn: int, _qa: dict[str, Any]) -> str:
                     if succeed:
                         if turn < min(2, len(ts)):
                             return f'<think>Hop {turn + 1}.</think><search mode="bm25">{ts[turn]}</search>'
@@ -122,7 +136,14 @@ def test_155k_snapshot_zh_ood_and_self_evolution(tmp_path: Path) -> None:
         ts = [doc_titles.get(g, "") for g in orig["gold_doc_ids"]]
         gs = orig["gold_doc_ids"]
 
-        def _unlock(_m, turn, _qa, tlist=ts, glist=gs, ans=orig["answer"]):
+        def _unlock(
+            _m: list[dict[str, str]],
+            turn: int,
+            _qa: dict[str, Any],
+            tlist: list[str] = ts,
+            glist: list[str] = gs,
+            ans: str = str(orig["answer"]),
+        ) -> str:
             if turn < min(2, len(tlist)):
                 return (
                     f'<think>Search entity hop {turn + 1}.</think><search mode="bm25">{tlist[turn]}</search>'

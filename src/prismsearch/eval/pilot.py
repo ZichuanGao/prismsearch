@@ -1,14 +1,16 @@
-"""Resumable multi-turn evaluation harness for OpenAI-compatible API endpoints."""
+"""Concurrent, resumable multi-turn evaluation harness for OpenAI-compatible endpoints."""
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from prismsearch.config import EngineConfig, RewardConfig, resolve_path
-from prismsearch.env.client import build_env_client
+from prismsearch.env.client import SearchEnvClient, build_env_client
 from prismsearch.rlvr.rollout import OpenAICompatiblePolicy, run_multi_turn_rollout
 from prismsearch.utils.logging import get_logger
 from prismsearch.utils.repro import (
@@ -29,10 +31,14 @@ def run_api_pilot(
     max_turns: int = 5,
     temperature: float = 0.2,
     two_action_baseline: bool = False,
+    concurrency: int = 4,
     seed: int = 42,
+    policy_override: OpenAICompatiblePolicy | None = None,
+    env_override: SearchEnvClient | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a remote or local OpenAI-compatible model with incremental JSONL checkpointing."""
+    """Evaluate an OpenAI-compatible model concurrently with thread-safe JSONL checkpointing."""
     seed_everything(seed)
+    workers = max(1, concurrency)
     out_root = resolve_path(out_dir)
     write_run_manifest(
         out_root,
@@ -42,62 +48,84 @@ def run_api_pilot(
             "max_turns": max_turns,
             "temperature": temperature,
             "two_action_baseline": two_action_baseline,
+            "concurrency": workers,
             "engine": engine_cfg.model_dump(),
         },
         seed,
     )
 
-    env_client = build_env_client(engine_cfg)
-    policy = OpenAICompatiblePolicy(temperature=temperature)
+    owns_env = env_override is None
+    env_client = env_override or build_env_client(engine_cfg)
+    owns_policy = policy_override is None
+    policy = policy_override or OpenAICompatiblePolicy(temperature=temperature)
+
     with resolve_path(qa_path).open("r", encoding="utf-8") as fh:
         qa_list = [json.loads(line) for line in fh][:num_questions]
 
     ckpt_jsonl = out_root / "records.jsonl"
     done_qids = load_completed_qids(ckpt_jsonl)
+    pending_items = [item for item in qa_list if str(item["id"]) not in done_qids]
     logger.info(
-        "Evaluation (%s, model=%s): %d/%d resumed",
+        "Evaluation (%s, model=%s, concurrency=%d): %d/%d already done, %d pending",
         "2act-baseline" if two_action_baseline else "3act-prismsearch",
         policy.model,
+        workers,
         len(done_qids),
         len(qa_list),
+        len(pending_items),
     )
 
-    try:
-        for idx, item in enumerate(qa_list, 1):
-            qid = str(item["id"])
-            if qid in done_qids:
-                continue
-            rec = run_multi_turn_rollout(
-                env_client=env_client,
-                qa_item=item,
-                policy_fn=policy,
-                max_turns=max_turns,
-                top_k=engine_cfg.top_k,
-                summary_sents=engine_cfg.summary_sents,
-                summary_words=engine_cfg.summary_words,
-                enable_summary=engine_cfg.enable_summary,
-                two_action_baseline=two_action_baseline,
-                reward_cfg=RewardConfig(lambda_ev=0.0 if two_action_baseline else 0.30),
-            )
-            append_jsonl_atomic(
-                ckpt_jsonl,
-                {
-                    "qid": rec.qid,
-                    "question": rec.question,
-                    "gold": rec.gold_answer,
-                    "pred": rec.pred_answer,
-                    "obs_total_chars": rec.obs_total_chars,
-                    "turns": len(rec.steps),
-                    "reward": dataclasses.asdict(rec.reward) if rec.reward else {},
-                    "explain": rec.explain,
-                },
-            )
-            if idx % 10 == 0 or idx == len(qa_list):
-                logger.info("Progress: %d/%d", idx, len(qa_list))
-    finally:
-        policy.close()
+    write_lock = threading.Lock()
+    reward_cfg = RewardConfig(lambda_ev=0.0 if two_action_baseline else 0.30)
 
-    rows = [json.loads(line) for line in ckpt_jsonl.open("r", encoding="utf-8") if line.strip()]
+    def _eval_one(item: dict[str, Any]) -> None:
+        rec = run_multi_turn_rollout(
+            env_client=env_client,
+            qa_item=item,
+            policy_fn=policy,
+            max_turns=max_turns,
+            top_k=engine_cfg.top_k,
+            summary_sents=engine_cfg.summary_sents,
+            summary_words=engine_cfg.summary_words,
+            enable_summary=engine_cfg.enable_summary,
+            two_action_baseline=two_action_baseline,
+            reward_cfg=reward_cfg,
+        )
+        row = {
+            "qid": rec.qid,
+            "question": rec.question,
+            "gold": rec.gold_answer,
+            "pred": rec.pred_answer,
+            "obs_total_chars": rec.obs_total_chars,
+            "turns": len(rec.steps),
+            "reward": dataclasses.asdict(rec.reward) if rec.reward else {},
+            "explain": rec.explain,
+        }
+        with write_lock:
+            append_jsonl_atomic(ckpt_jsonl, row)
+
+    try:
+        if pending_items:
+            completed_now = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_eval_one, item) for item in pending_items]
+                for fut in as_completed(futures):
+                    fut.result()
+                    completed_now += 1
+                    if completed_now % 10 == 0 or completed_now == len(pending_items):
+                        logger.info("Progress: %d/%d pending completed", completed_now, len(pending_items))
+    finally:
+        usage = policy.usage_snapshot()
+        if owns_policy:
+            policy.close()
+        if owns_env:
+            env_client.close()
+
+    rows = (
+        [json.loads(line) for line in ckpt_jsonl.open("r", encoding="utf-8") if line.strip()]
+        if ckpt_jsonl.exists()
+        else []
+    )
     n = max(1, len(rows))
     causes: Counter[str] = Counter()
     for r in rows:
@@ -114,6 +142,7 @@ def run_api_pilot(
         "avg_turns": round(sum(r["turns"] for r in rows) / n, 3),
         "avg_obs_chars": round(sum(r["obs_total_chars"] for r in rows) / n, 1),
         "failure_causes": dict(causes),
+        "token_usage": usage,
     }
     (out_root / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"

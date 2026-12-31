@@ -1,14 +1,20 @@
-"""Single-GPU multi-turn LoRA-GRPO trainer with observation masking and Clip-Higher."""
+"""Single-GPU multi-turn LoRA-GRPO trainer with fused logprobs, resume state, and dev validation."""
 
 from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 from typing import Any
 
 from prismsearch.config import GRPOTrainConfig, RewardConfig, resolve_path
 from prismsearch.env.client import SearchEnvClient, build_env_client
 from prismsearch.rlvr.masking import build_masked_trajectory_tensors
+from prismsearch.rlvr.objectives import (
+    TrainerState,
+    compute_grpo_token_loss_torch,
+    compute_token_logprobs,
+)
 from prismsearch.rlvr.protocol import (
     OFFLINE_HINT_MARKER,
     SYSTEM_PROMPT_2ACT_BASELINE,
@@ -223,10 +229,47 @@ def run_batched_group_rollouts(
     return records
 
 
+def _evaluate_dev_subset(
+    cfg: GRPOTrainConfig,
+    env_client: SearchEnvClient,
+    model: Any,
+    tokenizer: Any,
+    dev_qa: list[dict[str, Any]],
+    query_encoder: Any | None,
+) -> tuple[float, float]:
+    if not dev_qa:
+        return 0.0, 0.0
+    recs: list[RolloutRecord] = []
+    chunk = max(1, cfg.group_size)
+    for start in range(0, len(dev_qa), chunk):
+        batch = dev_qa[start : start + chunk]
+        recs.extend(
+            run_batched_group_rollouts(
+                env_client=env_client,
+                model=model,
+                tokenizer=tokenizer,
+                qa_items=batch,
+                max_turns=cfg.max_turns,
+                top_k=cfg.engine.top_k,
+                summary_sents=cfg.engine.summary_sents,
+                summary_words=cfg.engine.summary_words,
+                enable_summary=cfg.engine.enable_summary,
+                temperature=0.0,
+                max_new_tokens=cfg.max_new_tokens,
+                two_action_baseline=cfg.two_action_baseline,
+                query_encoder=query_encoder,
+                reward_cfg=cfg.reward,
+            )
+        )
+    n = max(1, len(recs))
+    em = sum(r.reward.em for r in recs if r.reward) / n
+    f1 = sum(r.reward.f1 for r in recs if r.reward) / n
+    return round(em, 4), round(f1, 4)
+
+
 def run_grpo_training(cfg: GRPOTrainConfig) -> None:
-    """Train a LoRA policy with multi-turn GRPO, observation masking, and Clip-Higher."""
+    """Train a LoRA policy with multi-turn GRPO, fused logprobs, resume state, and dev validation."""
     import torch
-    import torch.nn.functional as F
     from peft import LoraConfig, PeftModel, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -234,16 +277,15 @@ def run_grpo_training(cfg: GRPOTrainConfig) -> None:
     out_dir = resolve_path(cfg.output_dir)
     write_run_manifest(out_dir, cfg.model_dump(), cfg.seed)
 
-    env_client = build_env_client(cfg.engine)
-    query_encoder = None
-    if cfg.engine.embeddings_npy and resolve_path(cfg.engine.embeddings_npy).exists():
-        from prismsearch.data.embeddings import DenseQueryEncoder
-
-        query_encoder = DenseQueryEncoder(model_name=cfg.engine.embed_model)
+    state_file = out_dir / "trainer_state.json"
+    state = (TrainerState.load(state_file) if cfg.resume else None) or TrainerState()
 
     with resolve_path(cfg.train_qa).open("r", encoding="utf-8") as fh:
         train_qa = [json.loads(line) for line in fh][: cfg.max_samples]
-    logger.info("Loaded %d training queries | model=%s | G=%d", len(train_qa), cfg.model, cfg.group_size)
+    dev_qa: list[dict[str, Any]] = []
+    if cfg.eval_qa and resolve_path(cfg.eval_qa).exists():
+        with resolve_path(cfg.eval_qa).open("r", encoding="utf-8") as fh:
+            dev_qa = [json.loads(line) for line in fh][: cfg.eval_samples]
 
     tokenizer = AutoTokenizer.from_pretrained(cfg.model, trust_remote_code=True)
     if tokenizer.pad_token is None:
@@ -252,7 +294,16 @@ def run_grpo_training(cfg: GRPOTrainConfig) -> None:
     base_model = AutoModelForCausalLM.from_pretrained(
         cfg.model, torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
     )
-    if cfg.init_lora:
+
+    resume_lora = (
+        state.last_ckpt_dir
+        if (cfg.resume and state.last_ckpt_dir and Path(state.last_ckpt_dir).exists())
+        else ""
+    )
+    if resume_lora:
+        logger.info("Resuming LoRA adapter from checkpoint %s (step=%d)", resume_lora, state.total_steps)
+        model = PeftModel.from_pretrained(base_model, resume_lora, is_trainable=True)
+    elif cfg.init_lora:
         logger.info("Loading initial LoRA adapter from %s", cfg.init_lora)
         model = PeftModel.from_pretrained(base_model, str(resolve_path(cfg.init_lora)), is_trainable=True)
     else:
@@ -268,141 +319,168 @@ def run_grpo_training(cfg: GRPOTrainConfig) -> None:
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.print_trainable_parameters()
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=0.01)
+    if resume_lora and (Path(resume_lora) / "optimizer.pt").exists():
+        optimizer.load_state_dict(torch.load(Path(resume_lora) / "optimizer.pt", map_location="cpu"))
+
+    def _save_ckpt(ckpt_path: Path, ep: int, next_idx: int) -> None:
+        ckpt_path.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(str(ckpt_path))
+        tokenizer.save_pretrained(str(ckpt_path))
+        torch.save(optimizer.state_dict(), ckpt_path / "optimizer.pt")
+        state.epoch = ep
+        state.next_sample_idx = next_idx
+        state.last_ckpt_dir = str(ckpt_path)
+        state.save(state_file)
 
     metrics_path = out_dir / "train_metrics.jsonl"
-    skipped_zero_var = 0
-    total_steps = 0
 
-    for epoch in range(cfg.epochs):
-        for step_idx, qa in enumerate(train_qa):
-            t_step = time.perf_counter()
-            group_recs = run_batched_group_rollouts(
-                env_client=env_client,
-                model=model,
-                tokenizer=tokenizer,
-                qa_items=[qa] * cfg.group_size,
-                max_turns=cfg.max_turns,
-                top_k=cfg.engine.top_k,
-                summary_sents=cfg.engine.summary_sents,
-                summary_words=cfg.engine.summary_words,
-                enable_summary=cfg.engine.enable_summary,
-                temperature=cfg.temperature,
-                max_new_tokens=cfg.max_new_tokens,
-                two_action_baseline=cfg.two_action_baseline,
-                query_encoder=query_encoder,
-                reward_cfg=cfg.reward,
-            )
+    with build_env_client(cfg.engine) as env_client:
+        query_encoder = None
+        if cfg.engine.embeddings_npy and resolve_path(cfg.engine.embeddings_npy).exists():
+            from prismsearch.data.embeddings import DenseQueryEncoder
 
-            rewards = torch.tensor(
-                [r.reward.total for r in group_recs if r.reward is not None], dtype=torch.float32
-            )
-            std = rewards.std()
-            if std.item() < 1e-6:
-                skipped_zero_var += 1
-                continue
-            advantages = (rewards - rewards.mean()) / (std + 1e-6)
+            query_encoder = DenseQueryEncoder(model_name=cfg.engine.embed_model)
 
-            cached_trajs = []
-            total_group_tokens = 0.0
-            model.eval()
-            if hasattr(model.config, "use_cache"):
-                model.config.use_cache = False
+        logger.info("Loaded %d training queries | model=%s | G=%d", len(train_qa), cfg.model, cfg.group_size)
 
-            for rec, adv in zip(group_recs, advantages, strict=True):
-                ids, mask = build_masked_trajectory_tensors(tokenizer, rec.messages)
-                if len(ids) > cfg.max_seq_len:
-                    ids, mask = ids[: cfg.max_seq_len], mask[: cfg.max_seq_len]
-                n_asst = sum(mask[1:])
-                if n_asst == 0:
-                    continue
-                input_t = torch.tensor([ids], dtype=torch.long, device=model.device)
-                mask_t = torch.tensor([mask[1:]], dtype=torch.float32, device=model.device)
-                target_ids = input_t[:, 1:]
-
-                with torch.no_grad():
-                    old_logits = model(input_t).logits[:, :-1, :]
-                    old_lp = (
-                        F.log_softmax(old_logits, dim=-1)
-                        .gather(-1, target_ids.unsqueeze(-1))
-                        .squeeze(-1)
-                        .detach()
-                    )
-                    del old_logits
-                    with model.disable_adapter():
-                        ref_logits = model(input_t).logits[:, :-1, :]
-                        ref_lp = (
-                            F.log_softmax(ref_logits, dim=-1)
-                            .gather(-1, target_ids.unsqueeze(-1))
-                            .squeeze(-1)
-                            .detach()
-                        )
-                        del ref_logits
-
-                total_group_tokens += float(n_asst)
-                cached_trajs.append((input_t, target_ids, mask_t, old_lp, ref_lp, adv.to(model.device)))
-
-            if not cached_trajs or total_group_tokens < 1.0:
-                continue
-
-            model.train()
-            last_loss = 0.0
-            for _ in range(cfg.ppo_epochs):
-                optimizer.zero_grad()
-                epoch_loss = 0.0
-                for input_t, target_ids, mask_t, old_lp, ref_lp, adv_t in cached_trajs:
-                    logits = model(input_t).logits[:, :-1, :]
-                    tok_lp = F.log_softmax(logits, dim=-1).gather(-1, target_ids.unsqueeze(-1)).squeeze(-1)
-                    del logits
-
-                    ratio = torch.exp(torch.clamp(tok_lp - old_lp, -20.0, 20.0))
-                    clipped_ratio = torch.clamp(ratio, 1.0 - cfg.eps_low, 1.0 + cfg.eps_high)
-                    surr = torch.minimum(ratio * adv_t, clipped_ratio * adv_t)
-                    kl = torch.exp(torch.clamp(ref_lp - tok_lp, -20.0, 20.0)) - (ref_lp - tok_lp) - 1.0
-                    loss = ((-surr + cfg.kl_beta * kl) * mask_t).sum() / total_group_tokens
-                    loss.backward()
-                    epoch_loss += loss.item()
-
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                optimizer.step()
-                last_loss = epoch_loss
-
-            total_steps += 1
-            mean_em = sum(r.reward.em for r in group_recs if r.reward) / cfg.group_size
-            mean_f1 = sum(r.reward.f1 for r in group_recs if r.reward) / cfg.group_size
-            mean_turns = sum(len(r.steps) for r in group_recs) / cfg.group_size
-            log_row = {
-                "epoch": epoch,
-                "step": total_steps,
-                "sample_idx": step_idx,
-                "mean_reward": round(rewards.mean().item(), 4),
-                "std_reward": round(std.item(), 4),
-                "mean_em": round(mean_em, 4),
-                "mean_f1": round(mean_f1, 4),
-                "mean_turns": round(mean_turns, 2),
-                "loss": round(last_loss, 5),
-                "skipped_zero_var": skipped_zero_var,
-                "step_sec": round(time.perf_counter() - t_step, 2),
-            }
-            append_jsonl_atomic(metrics_path, log_row)
-            if total_steps % 10 == 0 or total_steps == 1:
-                logger.info(
-                    "[ep=%d step=%d] R=%.3f EM=%.3f F1=%.3f turns=%.2f loss=%.4f skip0=%d (%.1fs)",
-                    epoch,
-                    total_steps,
-                    log_row["mean_reward"],
-                    mean_em,
-                    mean_f1,
-                    mean_turns,
-                    last_loss,
-                    skipped_zero_var,
-                    log_row["step_sec"],
+        for epoch in range(state.epoch, cfg.epochs):
+            start_idx = state.next_sample_idx if epoch == state.epoch else 0
+            for step_idx in range(start_idx, len(train_qa)):
+                qa = train_qa[step_idx]
+                t_step = time.perf_counter()
+                group_recs = run_batched_group_rollouts(
+                    env_client=env_client,
+                    model=model,
+                    tokenizer=tokenizer,
+                    qa_items=[qa] * cfg.group_size,
+                    max_turns=cfg.max_turns,
+                    top_k=cfg.engine.top_k,
+                    summary_sents=cfg.engine.summary_sents,
+                    summary_words=cfg.engine.summary_words,
+                    enable_summary=cfg.engine.enable_summary,
+                    temperature=cfg.temperature,
+                    max_new_tokens=cfg.max_new_tokens,
+                    two_action_baseline=cfg.two_action_baseline,
+                    query_encoder=query_encoder,
+                    reward_cfg=cfg.reward,
                 )
-            if cfg.save_every > 0 and total_steps % cfg.save_every == 0:
-                ck = out_dir / f"checkpoint_step_{total_steps}"
-                model.save_pretrained(str(ck))
-                tokenizer.save_pretrained(str(ck))
 
-        ckpt_dir = out_dir / f"checkpoint_epoch_{epoch}"
-        model.save_pretrained(str(ckpt_dir))
-        tokenizer.save_pretrained(str(ckpt_dir))
-        logger.info("Saved checkpoint to %s", ckpt_dir)
+                rewards = torch.tensor(
+                    [r.reward.total for r in group_recs if r.reward is not None], dtype=torch.float32
+                )
+                std = rewards.std()
+                if std.item() < 1e-6:
+                    state.skipped_zero_var += 1
+                    continue
+                advantages = (rewards - rewards.mean()) / (std + 1e-6)
+
+                cached_trajs = []
+                total_group_tokens = 0.0
+                model.eval()
+                if hasattr(model.config, "use_cache"):
+                    model.config.use_cache = False
+
+                for rec, adv in zip(group_recs, advantages, strict=True):
+                    ids, mask = build_masked_trajectory_tensors(tokenizer, rec.messages)
+                    if len(ids) > cfg.max_seq_len:
+                        ids, mask = ids[: cfg.max_seq_len], mask[: cfg.max_seq_len]
+                    n_asst = sum(mask[1:])
+                    if n_asst == 0:
+                        continue
+                    input_t = torch.tensor([ids], dtype=torch.long, device=model.device)
+                    mask_t = torch.tensor([mask[1:]], dtype=torch.float32, device=model.device)
+                    target_ids = input_t[:, 1:]
+
+                    with torch.no_grad():
+                        old_logits = model(input_t).logits[:, :-1, :]
+                        old_lp = compute_token_logprobs(old_logits, target_ids).detach()
+                        del old_logits
+                        with model.disable_adapter():
+                            ref_logits = model(input_t).logits[:, :-1, :]
+                            ref_lp = compute_token_logprobs(ref_logits, target_ids).detach()
+                            del ref_logits
+
+                    total_group_tokens += float(n_asst)
+                    cached_trajs.append((input_t, target_ids, mask_t, old_lp, ref_lp, adv.to(model.device)))
+
+                if not cached_trajs or total_group_tokens < 1.0:
+                    continue
+
+                model.train()
+                last_loss = 0.0
+                for _ in range(cfg.ppo_epochs):
+                    optimizer.zero_grad()
+                    epoch_loss = 0.0
+                    for input_t, target_ids, mask_t, old_lp, ref_lp, adv_t in cached_trajs:
+                        logits = model(input_t).logits[:, :-1, :]
+                        tok_lp = compute_token_logprobs(logits, target_ids)
+                        del logits
+                        loss = compute_grpo_token_loss_torch(
+                            tok_lp=tok_lp,
+                            old_lp=old_lp,
+                            ref_lp=ref_lp,
+                            mask_t=mask_t,
+                            adv_t=adv_t,
+                            total_group_tokens=total_group_tokens,
+                            eps_low=cfg.eps_low,
+                            eps_high=cfg.eps_high,
+                            kl_beta=cfg.kl_beta,
+                        )
+                        loss.backward()
+                        epoch_loss += float(loss.item())
+
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
+                    last_loss = epoch_loss
+
+                state.total_steps += 1
+                mean_em = sum(r.reward.em for r in group_recs if r.reward) / cfg.group_size
+                mean_f1 = sum(r.reward.f1 for r in group_recs if r.reward) / cfg.group_size
+                mean_turns = sum(len(r.steps) for r in group_recs) / cfg.group_size
+                log_row: dict[str, Any] = {
+                    "epoch": epoch,
+                    "step": state.total_steps,
+                    "sample_idx": step_idx,
+                    "mean_reward": round(rewards.mean().item(), 4),
+                    "std_reward": round(std.item(), 4),
+                    "mean_em": round(mean_em, 4),
+                    "mean_f1": round(mean_f1, 4),
+                    "mean_turns": round(mean_turns, 2),
+                    "loss": round(last_loss, 5),
+                    "skipped_zero_var": state.skipped_zero_var,
+                    "step_sec": round(time.perf_counter() - t_step, 2),
+                }
+
+                if cfg.eval_every > 0 and dev_qa and state.total_steps % cfg.eval_every == 0:
+                    dev_em, dev_f1 = _evaluate_dev_subset(
+                        cfg, env_client, model, tokenizer, dev_qa, query_encoder
+                    )
+                    log_row["dev_em"] = dev_em
+                    log_row["dev_f1"] = dev_f1
+                    if dev_em > state.best_dev_em:
+                        state.best_dev_em = dev_em
+                        best_dir = out_dir / "best_lora"
+                        model.save_pretrained(str(best_dir))
+                        tokenizer.save_pretrained(str(best_dir))
+                        logger.info("Updated best_lora (dev_em=%.3f, dev_f1=%.3f)", dev_em, dev_f1)
+
+                append_jsonl_atomic(metrics_path, log_row)
+                if state.total_steps % 10 == 0 or state.total_steps == 1:
+                    logger.info(
+                        "[ep=%d step=%d] R=%.3f EM=%.3f F1=%.3f turns=%.2f loss=%.4f skip0=%d (%.1fs)",
+                        epoch,
+                        state.total_steps,
+                        log_row["mean_reward"],
+                        mean_em,
+                        mean_f1,
+                        mean_turns,
+                        last_loss,
+                        state.skipped_zero_var,
+                        log_row["step_sec"],
+                    )
+                if cfg.save_every > 0 and state.total_steps % cfg.save_every == 0:
+                    _save_ckpt(out_dir / f"checkpoint_step_{state.total_steps}", epoch, step_idx + 1)
+
+            ckpt_dir = out_dir / f"checkpoint_epoch_{epoch}"
+            _save_ckpt(ckpt_dir, epoch + 1, 0)
+            logger.info("Saved epoch checkpoint to %s", ckpt_dir)

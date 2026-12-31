@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from prismsearch.utils.repro import get_project_root
+
+TModel = TypeVar("TModel", bound=BaseModel)
 
 
 class _StrictModel(BaseModel):
@@ -43,6 +45,7 @@ class GRPOTrainConfig(_StrictModel):
     model: str = "Qwen/Qwen2.5-3B-Instruct"
     init_lora: str = ""
     train_qa: str = "data/processed/train_qa.jsonl"
+    eval_qa: str = "data/processed/dev_qa.jsonl"
     output_dir: str = "checkpoints/grpo_3act"
     group_size: int = Field(default=8, ge=2)
     max_turns: int = Field(default=4, ge=1)
@@ -58,6 +61,9 @@ class GRPOTrainConfig(_StrictModel):
     max_new_tokens: int = Field(default=384, ge=32)
     max_seq_len: int = Field(default=3072, ge=256)
     save_every: int = Field(default=100, ge=0)
+    eval_every: int = Field(default=100, ge=0)
+    eval_samples: int = Field(default=50, ge=1)
+    resume: bool = True
     two_action_baseline: bool = False
     engine: EngineConfig = Field(default_factory=EngineConfig)
     reward: RewardConfig = Field(default_factory=RewardConfig)
@@ -91,9 +97,9 @@ def resolve_path(raw_path: str, base_dir: Path | None = None) -> Path:
 
 def load_yaml_config(
     yaml_path: str | Path,
-    schema: type[BaseModel],
+    schema: type[TModel],
     overrides: dict[str, Any] | None = None,
-) -> Any:
+) -> TModel:
     """Load and validate a YAML file against a strict Pydantic schema."""
     path = resolve_path(str(yaml_path))
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}

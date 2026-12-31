@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -13,7 +12,8 @@
 
 namespace prismsearch {
 
-// Zero-allocation hot-path query-biased extractive summarizer supporting English and CJK text.
+// Query-biased extractive summarizer using string_view spans and thread_local scratch buffers
+// so sentence scoring performs zero heap allocations per candidate sentence.
 class ExtractiveSummarizer {
  public:
   ExtractiveSummarizer(int max_sentences = 2, int max_words = 45)
@@ -25,38 +25,50 @@ class ExtractiveSummarizer {
       return SafeUtf8Prefix(text, 260);
     }
 
+    struct QueryEntry {
+      std::string_view term;
+      float weight;
+    };
+
     thread_local std::vector<std::pair<size_t, size_t>> sents;
     thread_local std::vector<std::pair<float, size_t>> scored;
+    thread_local std::vector<QueryEntry> q_table;
+    thread_local std::vector<uint8_t> hit_flags;
+    thread_local std::vector<size_t> chosen;
+
     sents.clear();
     scored.clear();
+    q_table.clear();
 
     SplitSentences(text, sents);
     if (sents.empty()) return SafeUtf8Prefix(text, 260);
 
-    std::unordered_map<std::string, float> wmap;
-    wmap.reserve(q_terms.size() * 2);
+    q_table.reserve(q_terms.size());
     for (size_t i = 0; i < q_terms.size(); ++i) {
       float w = (i < q_weights.size()) ? q_weights[i] : 1.0f;
-      wmap[q_terms[i]] = w;
+      q_table.push_back({std::string_view(q_terms[i]), w});
     }
+    hit_flags.assign(q_table.size(), 0);
 
     bool any_match = false;
     scored.reserve(sents.size());
+    const std::string_view full_sv(text);
+
     for (size_t idx = 0; idx < sents.size(); ++idx) {
       const auto [s0, s1] = sents[idx];
-      std::string sub = text.substr(s0, s1 - s0);
-      auto toks = TokenizeBilingual(sub);
-      std::unordered_set<std::string> hit;
+      std::fill(hit_flags.begin(), hit_flags.end(), 0);
       float score = 0.0f;
-      for (const auto& t : toks) {
-        auto it = wmap.find(t);
-        if (it != wmap.end() && hit.insert(t).second) {
-          score += it->second;
+      TokenizeBilingualView(full_sv.substr(s0, s1 - s0), [&](std::string_view tok) {
+        for (size_t qi = 0; qi < q_table.size(); ++qi) {
+          if (!hit_flags[qi] && q_table[qi].term == tok) {
+            hit_flags[qi] = 1;
+            score += q_table[qi].weight;
+            break;
+          }
         }
-      }
+      });
       if (score > 0.0f) {
         any_match = true;
-        // Mild lead-sentence preference breaks ties toward introductory facts.
         score += 0.02f / static_cast<float>(idx + 1);
       }
       scored.push_back({score, idx});
@@ -72,7 +84,7 @@ class ExtractiveSummarizer {
                         return a.first != b.first ? a.first > b.first : a.second < b.second;
                       });
 
-    std::vector<size_t> chosen;
+    chosen.clear();
     chosen.reserve(keep);
     for (size_t i = 0; i < keep; ++i) {
       if (scored[i].first > 0.0f || i == 0) chosen.push_back(scored[i].second);
@@ -90,8 +102,7 @@ class ExtractiveSummarizer {
         out += (chosen[i] == chosen[i - 1] + 1) ? " " : " ... ";
       }
       const auto [s0, s1] = sents[s_idx];
-      std::string sent = text.substr(s0, s1 - s0);
-      out += TrimSentenceToBudget(sent, wmap, per_sent_budget);
+      AppendTrimmedSentence(full_sv.substr(s0, s1 - s0), q_table, per_sent_budget, out);
     }
     return out;
   }
@@ -139,22 +150,21 @@ class ExtractiveSummarizer {
     if (start < n) push_trimmed(start, n);
   }
 
-  static std::string TrimSentenceToBudget(const std::string& sent,
-                                          const std::unordered_map<std::string, float>& wmap,
-                                          size_t word_budget) {
-    // Check if sentence is predominantly CJK (few ASCII spaces).
+  template <typename QueryTable>
+  static void AppendTrimmedSentence(std::string_view sent, const QueryTable& q_table,
+                                    size_t word_budget, std::string& out) {
     size_t spaces = 0;
     for (char c : sent) {
       if (c == ' ') ++spaces;
     }
     if (spaces < 3) {
-      const size_t max_bytes = word_budget * 6;
-      if (sent.size() <= max_bytes) return sent;
-      return SafeUtf8Prefix(sent, max_bytes);
+      std::string_view cut = SafeUtf8PrefixView(sent, word_budget * 6);
+      out.append(cut.data(), cut.size());
+      return;
     }
 
-    // Split into whitespace-delimited words with byte spans.
-    std::vector<std::pair<size_t, size_t>> words;
+    thread_local std::vector<std::pair<size_t, size_t>> words;
+    words.clear();
     size_t i = 0;
     const size_t n = sent.size();
     while (i < n) {
@@ -163,20 +173,23 @@ class ExtractiveSummarizer {
       while (i < n && !std::isspace(static_cast<unsigned char>(sent[i]))) ++i;
       if (i > w0) words.push_back({w0, i});
     }
-    if (words.size() <= word_budget) return sent;
+    if (words.size() <= word_budget) {
+      out.append(sent.data(), sent.size());
+      return;
+    }
 
-    // Locate the highest-weight matched word to center the sliding window.
     size_t best_idx = 0;
     float best_w = -1.0f;
     for (size_t idx = 0; idx < words.size(); ++idx) {
-      auto toks = TokenizeBilingual(sent.substr(words[idx].first, words[idx].second - words[idx].first));
-      for (const auto& t : toks) {
-        auto it = wmap.find(t);
-        if (it != wmap.end() && it->second > best_w) {
-          best_w = it->second;
-          best_idx = idx;
+      std::string_view w_sv = sent.substr(words[idx].first, words[idx].second - words[idx].first);
+      TokenizeBilingualView(w_sv, [&](std::string_view tok) {
+        for (const auto& qe : q_table) {
+          if (qe.term == tok && qe.weight > best_w) {
+            best_w = qe.weight;
+            best_idx = idx;
+          }
         }
-      }
+      });
     }
 
     size_t half = word_budget / 2;
@@ -185,10 +198,11 @@ class ExtractiveSummarizer {
       win_start = words.size() - word_budget;
     }
     size_t win_end = win_start + word_budget - 1;
-    std::string res = sent.substr(words[win_start].first, words[win_end].second - words[win_start].first);
-    if (win_start > 0) res = "... " + res;
-    if (win_end + 1 < words.size()) res += " ...";
-    return res;
+    if (win_start > 0) out += "... ";
+    std::string_view win_sv = sent.substr(words[win_start].first,
+                                          words[win_end].second - words[win_start].first);
+    out.append(win_sv.data(), win_sv.size());
+    if (win_end + 1 < words.size()) out += " ...";
   }
 
   int max_sentences_;

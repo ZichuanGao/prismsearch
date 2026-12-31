@@ -2,6 +2,7 @@ seed: 42
 model: Qwen/Qwen2.5-3B-Instruct
 init_lora: ""
 train_qa: data/processed/train_qa.jsonl
+eval_qa: data/processed/dev_qa.jsonl
 output_dir: checkpoints/grpo_3act
 group_size: 8
 max_turns: 4
@@ -17,6 +18,9 @@ temperature: 0.8
 max_new_tokens: 384
 max_seq_len: 3072
 save_every: 100
+eval_every: 100
+eval_samples: 50
+resume: true
 two_action_baseline: false
 engine:
   corpus_path: data/processed/corpus.jsonl

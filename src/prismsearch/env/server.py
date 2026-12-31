@@ -1,21 +1,23 @@
-"""FastAPI rollout server with lifespan index loading and /metrics telemetry."""
+"""FastAPI rollout server with lifespan loading, request tracing, bounds, and Prometheus metrics."""
 
 from __future__ import annotations
 
 import os
 import threading
 import time
+import uuid
 from collections import Counter, deque
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from prismsearch.config import EngineConfig
-from prismsearch.env.client import InProcessClient
+from prismsearch.env.client import InProcessClient, SearchResponseDTO
 from prismsearch.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -51,55 +53,82 @@ class _ServerMetrics:
                 "search_latency_ms": {"p50": round(p50, 3), "p99": round(p99, 3), "samples": len(lats)},
             }
 
+    def render_prometheus(self, engine_stats: dict[str, Any]) -> str:
+        snap = self.snapshot()
+        lines = [
+            "# HELP prismsearch_uptime_seconds Server uptime in seconds.",
+            "# TYPE prismsearch_uptime_seconds gauge",
+            f"prismsearch_uptime_seconds {snap['uptime_sec']}",
+            "# HELP prismsearch_doc_count Indexed document count.",
+            "# TYPE prismsearch_doc_count gauge",
+            f"prismsearch_doc_count {engine_stats.get('doc_count', 0)}",
+            "# HELP prismsearch_posting_compression_ratio Raw to compressed posting byte ratio.",
+            "# TYPE prismsearch_posting_compression_ratio gauge",
+            f"prismsearch_posting_compression_ratio {engine_stats.get('compression_ratio', 0.0)}",
+            "# HELP prismsearch_search_latency_ms Rolling search latency quantiles in milliseconds.",
+            "# TYPE prismsearch_search_latency_ms gauge",
+            f'prismsearch_search_latency_ms{{quantile="0.50"}} {snap["search_latency_ms"]["p50"]}',
+            f'prismsearch_search_latency_ms{{quantile="0.99"}} {snap["search_latency_ms"]["p99"]}',
+            "# HELP prismsearch_requests_total Endpoint request counter.",
+            "# TYPE prismsearch_requests_total counter",
+        ]
+        for ep, cnt in sorted(snap["request_counts"].items()):
+            lines.append(f'prismsearch_requests_total{{endpoint="{ep}"}} {cnt}')
+        lines.append("# HELP prismsearch_route_hits_total Search execution route counter.")
+        lines.append("# TYPE prismsearch_route_hits_total counter")
+        for rt, cnt in sorted(snap["route_counts"].items()):
+            lines.append(f'prismsearch_route_hits_total{{route="{rt}"}} {cnt}')
+        return "\n".join(lines) + "\n"
+
 
 class SearchRequest(BaseModel):
-    query: str
+    query: str = Field(min_length=1, max_length=2048)
     mode: str = Field(default="bm25", description="bm25 or hybrid")
-    filter: str = Field(default="", description="Filter expression, e.g. year>=2024;type=event")
+    filter: str = Field(default="", max_length=256, description="e.g. year>=2024;type=event")
     top_k: int = Field(default=5, ge=1, le=500)
     summary_sents: int = Field(default=2, ge=1, le=10)
     summary_words: int = Field(default=45, ge=8, le=300)
     enable_summary: bool = True
-    query_vec: list[float] = Field(default_factory=list)
+    query_vec: list[float] = Field(default_factory=list, max_length=4096)
 
 
 class BatchSearchRequest(BaseModel):
-    queries: list[str]
-    modes: list[str] = Field(default_factory=list)
-    filters: list[str] = Field(default_factory=list)
+    queries: list[str] = Field(min_length=1, max_length=1024)
+    modes: list[str] = Field(default_factory=list, max_length=1024)
+    filters: list[str] = Field(default_factory=list, max_length=1024)
     top_k: int = Field(default=5, ge=1, le=500)
     summary_sents: int = Field(default=2, ge=1, le=10)
     summary_words: int = Field(default=45, ge=8, le=300)
     enable_summary: bool = True
-    num_threads: int = Field(default=0, ge=0)
-    query_vecs: list[list[float]] = Field(default_factory=list)
+    num_threads: int = Field(default=0, ge=0, le=128)
+    query_vecs: list[list[float]] = Field(default_factory=list, max_length=1024)
 
 
 class ReadRequest(BaseModel):
-    doc_id: str
-    focus_query: str = ""
+    doc_id: str = Field(min_length=1, max_length=128)
+    focus_query: str = Field(default="", max_length=1024)
     max_words: int = Field(default=120, ge=16, le=1000)
 
 
 class StepItem(BaseModel):
-    action: str
-    query: str = ""
-    mode: str = "bm25"
-    filter: str = ""
-    doc_id: str = ""
-    returned_doc_ids: list[str] = Field(default_factory=list)
-    returned_snippets: list[str] = Field(default_factory=list)
-    query_vec: list[float] = Field(default_factory=list)
+    action: str = Field(max_length=32)
+    query: str = Field(default="", max_length=2048)
+    mode: str = Field(default="bm25", max_length=32)
+    filter: str = Field(default="", max_length=256)
+    doc_id: str = Field(default="", max_length=128)
+    returned_doc_ids: list[str] = Field(default_factory=list, max_length=500)
+    returned_snippets: list[str] = Field(default_factory=list, max_length=500)
+    query_vec: list[float] = Field(default_factory=list, max_length=4096)
 
 
 class ExplainRequest(BaseModel):
-    steps: list[StepItem]
-    gold_doc_ids: list[str]
-    gold_answer: str
+    steps: list[StepItem] = Field(max_length=64)
+    gold_doc_ids: list[str] = Field(min_length=1, max_length=64)
+    gold_answer: str = Field(max_length=1024)
     top_k: int = Field(default=5, ge=1, le=500)
 
 
-def _ser_search(dto: Any) -> dict[str, Any]:
+def _ser_search(dto: SearchResponseDTO) -> dict[str, Any]:
     return {
         "route_used": dto.route_used,
         "latency_us": round(dto.latency_us, 2),
@@ -128,7 +157,7 @@ def create_app(
     metrics = _ServerMetrics()
 
     @asynccontextmanager
-    async def lifespan(application: FastAPI):
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         if preloaded_client is not None:
             application.state.client = preloaded_client
         else:
@@ -144,14 +173,27 @@ def create_app(
 
     app = FastAPI(title="PrismSearch Rollout Server", version="0.1.0", lifespan=lifespan)
 
+    @app.middleware("http")
+    async def _trace_headers_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+        t0 = time.perf_counter()
+        response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        response.headers["X-Request-ID"] = req_id
+        response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.3f}"
+        return response
+
     def _get_client() -> InProcessClient:
-        client = getattr(app.state, "client", None)
+        client: InProcessClient | None = getattr(app.state, "client", None)
         if client is None:
             raise HTTPException(status_code=503, detail="Search engine not initialized")
         return client
 
     @app.exception_handler(Exception)
-    async def _unhandled_exception_handler(_request: Any, exc: Exception) -> JSONResponse:
+    async def _unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
         logger.exception("Unhandled error: %s", exc)
         return JSONResponse(status_code=500, content={"error": str(exc)})
 
@@ -171,6 +213,11 @@ def create_app(
         data = metrics.snapshot()
         data["engine"] = _get_client().stats()
         return data
+
+    @app.get("/metrics/prometheus", response_class=PlainTextResponse)
+    def get_prometheus_metrics() -> PlainTextResponse:
+        body = metrics.render_prometheus(_get_client().stats())
+        return PlainTextResponse(content=body, media_type="text/plain; version=0.0.4")
 
     @app.post("/search")
     def search(req: SearchRequest) -> dict[str, Any]:
@@ -227,6 +274,7 @@ def create_app(
 
     @app.post("/explain")
     def explain(req: ExplainRequest) -> dict[str, Any]:
+        metrics.record_endpoint("explain")
         er = _get_client().explain_trajectory(
             [s.model_dump() for s in req.steps],
             req.gold_doc_ids,

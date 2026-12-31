@@ -1,37 +1,51 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
 namespace prismsearch {
 
-inline std::vector<std::string> TokenizeBilingual(const std::string& text) {
-  static const std::unordered_set<std::string> kEnStop = {
+inline const std::unordered_set<std::string_view>& EnglishStopwords() {
+  static const std::unordered_set<std::string_view> kEnStop = {
       "the",  "a",    "an",    "of",    "in",   "on",   "at",    "to",   "for",
       "and",  "or",   "is",    "are",   "was",  "were", "be",    "been", "by",
       "with", "as",   "from",  "that",  "this", "it",   "its",   "which","who",
       "what", "when", "where", "how",   "did",  "do",   "does",  "has",  "have",
       "had",  "not",  "but",   "into",  "about","than", "then",  "also", "such"};
+  return kEnStop;
+}
 
-  std::vector<std::string> toks;
-  toks.reserve(text.size() / 4 + 4);
+// Allocation-free streaming bilingual tokenizer emitting lowercase ASCII tokens and CJK 1/2-grams
+// via stack buffers into `emit(std::string_view)`.
+template <typename EmitFn>
+inline void TokenizeBilingualView(std::string_view text, EmitFn&& emit) {
+  const auto& stop = EnglishStopwords();
   const size_t n = text.size();
-  std::vector<std::string> cjk_run;
+
+  thread_local std::vector<std::string_view> cjk_run;
+  cjk_run.clear();
+
+  char ascii_buf[64];
+  char bigram_buf[6];
 
   auto flush_cjk = [&]() {
     if (cjk_run.size() == 1) {
-      toks.push_back(cjk_run[0]);
+      emit(cjk_run[0]);
     } else if (cjk_run.size() >= 2) {
       for (size_t k = 0; k + 1 < cjk_run.size(); ++k) {
-        toks.push_back(cjk_run[k] + cjk_run[k + 1]);
+        std::copy_n(cjk_run[k].data(), 3, bigram_buf);
+        std::copy_n(cjk_run[k + 1].data(), 3, bigram_buf + 3);
+        emit(std::string_view(bigram_buf, 6));
       }
-      for (const auto& ch : cjk_run) toks.push_back(ch);
+      for (const auto& ch : cjk_run) emit(ch);
     }
     cjk_run.clear();
   };
@@ -41,13 +55,26 @@ inline std::vector<std::string> TokenizeBilingual(const std::string& text) {
     if (c < 0x80) {
       if (!cjk_run.empty()) flush_cjk();
       if (std::isalnum(c)) {
-        std::string w;
+        size_t wlen = 0;
+        std::string heap_fallback;
         while (i < n && static_cast<unsigned char>(text[i]) < 0x80 &&
                std::isalnum(static_cast<unsigned char>(text[i]))) {
-          w.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(text[i]))));
+          char lc = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i])));
+          if (wlen < sizeof(ascii_buf)) {
+            ascii_buf[wlen] = lc;
+          } else {
+            if (heap_fallback.empty()) heap_fallback.assign(ascii_buf, sizeof(ascii_buf));
+            heap_fallback.push_back(lc);
+          }
+          ++wlen;
           ++i;
         }
-        if (w.size() >= 2 && !kEnStop.count(w)) toks.push_back(std::move(w));
+        if (wlen >= 2) {
+          std::string_view tok = heap_fallback.empty()
+                                     ? std::string_view(ascii_buf, wlen)
+                                     : std::string_view(heap_fallback);
+          if (!stop.count(tok)) emit(tok);
+        }
       } else {
         ++i;
       }
@@ -60,16 +87,22 @@ inline std::vector<std::string> TokenizeBilingual(const std::string& text) {
                       (static_cast<unsigned char>(text[i + 2]) & 0x3F);
         if (cp >= 0x4E00 && cp <= 0x9FFF) {
           cjk_run.push_back(text.substr(i, 3));
-        } else {
-          if (!cjk_run.empty()) flush_cjk();
+        } else if (!cjk_run.empty()) {
+          flush_cjk();
         }
-      } else {
-        if (!cjk_run.empty()) flush_cjk();
+      } else if (!cjk_run.empty()) {
+        flush_cjk();
       }
       i += static_cast<size_t>(len);
     }
   }
   if (!cjk_run.empty()) flush_cjk();
+}
+
+inline std::vector<std::string> TokenizeBilingual(const std::string& text) {
+  std::vector<std::string> toks;
+  toks.reserve(text.size() / 4 + 4);
+  TokenizeBilingualView(text, [&](std::string_view sv) { toks.emplace_back(sv); });
   return toks;
 }
 
@@ -83,8 +116,16 @@ inline std::string ToLowerAscii(const std::string& s) {
   return out;
 }
 
-// Truncates a UTF-8 string to at most max_bytes without splitting multi-byte code points.
 inline std::string SafeUtf8Prefix(const std::string& s, size_t max_bytes) {
+  if (s.size() <= max_bytes) return s;
+  size_t end = max_bytes;
+  while (end > 0 && (static_cast<unsigned char>(s[end]) & 0xC0) == 0x80) {
+    --end;
+  }
+  return s.substr(0, end);
+}
+
+inline std::string_view SafeUtf8PrefixView(std::string_view s, size_t max_bytes) {
   if (s.size() <= max_bytes) return s;
   size_t end = max_bytes;
   while (end > 0 && (static_cast<unsigned char>(s[end]) & 0xC0) == 0x80) {
@@ -175,22 +216,25 @@ inline uint64_t Fnv1a(const std::string& s) {
   return h;
 }
 
-inline uint32_t UpdateCRC32(uint32_t crc, const uint8_t* data, size_t len) {
-  static uint32_t table[256];
-  static bool initialized = false;
-  if (!initialized) {
-    for (uint32_t i = 0; i < 256; ++i) {
-      uint32_t c = i;
-      for (int k = 0; k < 8; ++k) {
-        c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
-      }
-      table[i] = c;
+// Compile-time CRC32 lookup table (thread-safe, zero runtime initialization).
+constexpr std::array<uint32_t, 256> BuildCrc32Table() {
+  std::array<uint32_t, 256> table{};
+  for (uint32_t i = 0; i < 256; ++i) {
+    uint32_t c = i;
+    for (int k = 0; k < 8; ++k) {
+      c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
     }
-    initialized = true;
+    table[i] = c;
   }
+  return table;
+}
+
+inline constexpr std::array<uint32_t, 256> kCrc32Table = BuildCrc32Table();
+
+inline uint32_t UpdateCRC32(uint32_t crc, const uint8_t* data, size_t len) {
   uint32_t c = crc ^ 0xFFFFFFFFU;
   for (size_t i = 0; i < len; ++i) {
-    c = table[(c ^ data[i]) & 0xFFU] ^ (c >> 8);
+    c = kCrc32Table[(c ^ data[i]) & 0xFFU] ^ (c >> 8);
   }
   return c ^ 0xFFFFFFFFU;
 }

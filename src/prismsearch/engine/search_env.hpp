@@ -1,6 +1,8 @@
 #pragma once
 
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -8,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -66,8 +69,8 @@ struct EngineStats {
 
 class SearchEngine {
  public:
-  static constexpr char kSnapshotMagic[8] = {'P', 'R', 'I', 'S', 'M', '0', '0', '1'};
-  static constexpr uint32_t kSnapshotVersion = 1;
+  static constexpr char kSnapshotMagic[8] = {'P', 'R', 'I', 'S', 'M', '0', '0', '2'};
+  static constexpr uint32_t kSnapshotVersion = 2;
 
   explicit SearchEngine(size_t vec_dim = 128, size_t ivf_nlist = 64)
       : vec_dim_(vec_dim), ivf_nlist_(ivf_nlist) {}
@@ -88,6 +91,8 @@ class SearchEngine {
   void BuildIndex(bool build_vectors = true) {
     const size_t N = docs_.size();
     if (N == 0) return;
+
+    RebuildColumnarMetadata();
 
     std::unordered_map<std::string, std::vector<std::pair<uint32_t, uint8_t>>> raw_inv;
     doc_len_.assign(N, 0);
@@ -165,7 +170,7 @@ class SearchEngine {
     std::vector<float> tmp(dim);
     for (size_t i = 0; i < n_docs; ++i) {
       const float* row = fp32_matrix + i * dim;
-      float norm = std::sqrt(DotFP32AVX2(row, row, dim));
+      float norm = std::sqrt(DotFP32SIMD(row, row, dim));
       if (norm > 1e-8f) {
         for (size_t j = 0; j < dim; ++j) tmp[j] = row[j] / norm;
       } else {
@@ -371,6 +376,7 @@ class SearchEngine {
     if (!ifs || stored_crc != crc) {
       throw std::runtime_error("Snapshot CRC32 checksum mismatch: " + path);
     }
+    RebuildColumnarMetadata();
     built_ = true;
   }
 
@@ -459,6 +465,7 @@ class SearchEngine {
     return rsp;
   }
 
+  // Thread-safe parallel batch search using directive-scoped num_threads (no global OMP mutation).
   std::vector<SearchResponse> BatchSearch(const std::vector<std::string>& queries,
                                           const std::vector<std::string>& modes,
                                           const std::vector<std::string>& filters,
@@ -468,9 +475,14 @@ class SearchEngine {
                                           const std::vector<std::vector<float>>& query_vecs = {}) const {
     const size_t B = queries.size();
     std::vector<SearchResponse> out(B);
-    if (num_threads > 0) omp_set_num_threads(num_threads);
     static const std::vector<float> kEmptyVec;
-#pragma omp parallel for schedule(dynamic, 4)
+
+#ifdef _OPENMP
+    const int eff_threads = (num_threads > 0) ? num_threads : omp_get_max_threads();
+#pragma omp parallel for schedule(dynamic, 4) num_threads(eff_threads) if (B > 1 && eff_threads > 1)
+#else
+    (void)num_threads;
+#endif
     for (size_t i = 0; i < B; ++i) {
       const std::string m = (i < modes.size() && !modes[i].empty()) ? modes[i] : "bm25";
       const std::string f = (i < filters.size()) ? filters[i] : "";
@@ -559,12 +571,65 @@ class SearchEngine {
   size_t NumDocs() const { return docs_.size(); }
 
  private:
-  inline bool MatchFilter(uint32_t lid, const FilterSpec& fs) const {
-    if (!fs.active) return true;
-    const auto& d = docs_[lid];
-    if (fs.min_year > 0 && d.year < fs.min_year) return false;
-    if (fs.max_year < 999999 && d.year > fs.max_year) return false;
-    if (!fs.category.empty() && d.category != fs.category) return false;
+  struct CompiledFilter {
+    bool active = false;
+    bool impossible = false;
+    int16_t min_year = -32768;
+    int16_t max_year = 32767;
+    int cat_id = -1;  // -1 => any category; >= 0 => exact cat_id
+  };
+
+  void RebuildColumnarMetadata() {
+    const size_t N = docs_.size();
+    doc_years_.resize(N);
+    doc_cat_ids_.resize(N);
+    cat_to_id_.clear();
+    cat_postings_.clear();
+
+    for (uint32_t i = 0; i < N; ++i) {
+      int y = std::clamp(docs_[i].year, -32000, 32000);
+      doc_years_[i] = static_cast<int16_t>(y);
+      const std::string& cat = docs_[i].category;
+      auto it = cat_to_id_.find(cat);
+      uint16_t cid = 0;
+      if (it == cat_to_id_.end()) {
+        cid = static_cast<uint16_t>(cat_postings_.size());
+        cat_to_id_[cat] = cid;
+        cat_postings_.emplace_back();
+      } else {
+        cid = it->second;
+      }
+      doc_cat_ids_[i] = cid;
+      cat_postings_[cid].push_back(i);
+    }
+  }
+
+  CompiledFilter CompileFilter(const FilterSpec& fs) const {
+    CompiledFilter cf;
+    if (!fs.active) return cf;
+    cf.active = true;
+    if (fs.min_year > 0) cf.min_year = static_cast<int16_t>(std::clamp(fs.min_year, -32000, 32000));
+    if (fs.max_year < 999999) cf.max_year = static_cast<int16_t>(std::clamp(fs.max_year, -32000, 32000));
+    if (cf.min_year > cf.max_year) {
+      cf.impossible = true;
+      return cf;
+    }
+    if (!fs.category.empty()) {
+      auto it = cat_to_id_.find(fs.category);
+      if (it == cat_to_id_.end()) {
+        cf.impossible = true;
+      } else {
+        cf.cat_id = static_cast<int>(it->second);
+      }
+    }
+    return cf;
+  }
+
+  inline bool MatchCompiledFilter(uint32_t lid, const CompiledFilter& cf) const {
+    if (!cf.active) return true;
+    int16_t y = doc_years_[lid];
+    if (y < cf.min_year || y > cf.max_year) return false;
+    if (cf.cat_id >= 0 && doc_cat_ids_[lid] != static_cast<uint16_t>(cf.cat_id)) return false;
     return true;
   }
 
@@ -572,6 +637,9 @@ class SearchEngine {
                std::vector<std::pair<uint32_t, float>>& out) const {
     out.clear();
     if (q_terms.empty()) return;
+    CompiledFilter cf = CompileFilter(fs);
+    if (cf.impossible) return;
+
     thread_local std::vector<uint32_t> stamp;
     thread_local std::vector<float> acc;
     thread_local uint32_t cur_gen = 0;
@@ -579,8 +647,8 @@ class SearchEngine {
     if (stamp.size() < docs_.size()) {
       stamp.assign(docs_.size(), 0);
       acc.assign(docs_.size(), 0.0f);
-    }
-    if (++cur_gen == 0) {
+      cur_gen = 1;
+    } else if (++cur_gen == 0) {
       std::fill(stamp.begin(), stamp.end(), 0);
       cur_gen = 1;
     }
@@ -596,7 +664,7 @@ class SearchEngine {
       const auto& cp = it->second;
       const float idf = cp.idf;
       cp.ForEach([&](uint32_t lid, uint8_t tf_u8) {
-        if (fs.active && !MatchFilter(lid, fs)) return;
+        if (cf.active && !MatchCompiledFilter(lid, cf)) return;
         float tf = static_cast<float>(tf_u8);
         float denom = tf + k1 * (1.0f - b + b * static_cast<float>(doc_len_[lid]) * inv_avgdl);
         float sc = idf * (tf * (k1 + 1.0f)) / denom;
@@ -631,7 +699,7 @@ class SearchEngine {
         out[d] += sgn * w;
       }
     }
-    float norm = std::sqrt(DotFP32AVX2(out, out, vec_dim_));
+    float norm = std::sqrt(DotFP32SIMD(out, out, vec_dim_));
     if (norm > 1e-8f) {
       for (size_t i = 0; i < vec_dim_; ++i) out[i] /= norm;
     }
@@ -642,9 +710,15 @@ class SearchEngine {
                        std::vector<std::pair<uint32_t, float>>& out,
                        std::string& route_name) const {
     out.clear();
+    CompiledFilter cf = CompileFilter(fs);
+    if (cf.impossible) {
+      route_name = "avx2_u8_empty_filter";
+      return;
+    }
+
     std::vector<float> q_fp(vec_dim_, 0.0f);
     if (query_vec_ext != nullptr) {
-      float norm = std::sqrt(DotFP32AVX2(query_vec_ext, query_vec_ext, vec_dim_));
+      float norm = std::sqrt(DotFP32SIMD(query_vec_ext, query_vec_ext, vec_dim_));
       if (norm > 1e-8f) {
         for (size_t j = 0; j < vec_dim_; ++j) q_fp[j] = query_vec_ext[j] / norm;
       }
@@ -659,17 +733,32 @@ class SearchEngine {
       q_bias += q_fp[j];
     }
 
-    if (fs.active) {
-      std::vector<uint32_t> allowed;
-      for (uint32_t i = 0; i < docs_.size(); ++i) {
-        if (MatchFilter(i, fs)) allowed.push_back(i);
+    if (cf.active) {
+      thread_local std::vector<uint32_t> allowed;
+      allowed.clear();
+      if (cf.cat_id >= 0) {
+        // Scan only the matching category's posting list instead of all N documents.
+        const auto& cat_lids = cat_postings_[static_cast<size_t>(cf.cat_id)];
+        allowed.reserve(cat_lids.size());
+        for (uint32_t lid : cat_lids) {
+          int16_t y = doc_years_[lid];
+          if (y >= cf.min_year && y <= cf.max_year) allowed.push_back(lid);
+        }
+      } else {
+        // Contiguous int16_t array scan (620 KB for 155k docs -> L2/L3 cache resident).
+        const size_t N = doc_years_.size();
+        for (uint32_t i = 0; i < N; ++i) {
+          int16_t y = doc_years_[i];
+          if (y >= cf.min_year && y <= cf.max_year) allowed.push_back(i);
+        }
       }
+
       double sel = static_cast<double>(allowed.size()) / std::max<size_t>(1, docs_.size());
       if (sel <= 0.02 || allowed.size() <= 4096) {
         route_name = "avx2_u8_prefilter";
         out.reserve(allowed.size());
         for (uint32_t d : allowed) {
-          out.push_back({d, DotUint8AVX2(q_scaled.data(), q_bias, &vec_u8_[d * vec_dim_], vec_dim_)});
+          out.push_back({d, DotUint8SIMD(q_scaled.data(), q_bias, &vec_u8_[d * vec_dim_], vec_dim_)});
         }
         size_t k = std::min(keep_k, out.size());
         std::partial_sort(out.begin(), out.begin() + k, out.end(),
@@ -679,18 +768,18 @@ class SearchEngine {
       }
     }
 
-    route_name = fs.active ? "avx2_u8_ivf_filter" : "avx2_u8_ivf";
+    route_name = cf.active ? "avx2_u8_ivf_filter" : "avx2_u8_ivf";
     size_t nprobe = std::min<size_t>(8, ivf_nlist_eff_);
     std::vector<std::pair<float, uint32_t>> cs(ivf_nlist_eff_);
     for (size_t c = 0; c < ivf_nlist_eff_; ++c) {
-      cs[c] = {DotFP32AVX2(q_fp.data(), &centroids_[c * vec_dim_], vec_dim_), static_cast<uint32_t>(c)};
+      cs[c] = {DotFP32SIMD(q_fp.data(), &centroids_[c * vec_dim_], vec_dim_), static_cast<uint32_t>(c)};
     }
     std::partial_sort(cs.begin(), cs.begin() + nprobe, cs.end(),
                       [](const auto& a, const auto& b) { return a.first > b.first; });
     for (size_t p = 0; p < nprobe; ++p) {
       for (uint32_t d : ivf_lists_[cs[p].second]) {
-        if (fs.active && !MatchFilter(d, fs)) continue;
-        out.push_back({d, DotUint8AVX2(q_scaled.data(), q_bias, &vec_u8_[d * vec_dim_], vec_dim_)});
+        if (cf.active && !MatchCompiledFilter(d, cf)) continue;
+        out.push_back({d, DotUint8SIMD(q_scaled.data(), q_bias, &vec_u8_[d * vec_dim_], vec_dim_)});
       }
     }
     size_t k = std::min(keep_k, out.size());
@@ -702,6 +791,10 @@ class SearchEngine {
   std::vector<DocRecord> docs_;
   std::unordered_map<std::string, uint32_t> doc_id_to_lid_;
   std::vector<uint32_t> doc_len_;
+  std::vector<int16_t> doc_years_;
+  std::vector<uint16_t> doc_cat_ids_;
+  std::unordered_map<std::string, uint16_t> cat_to_id_;
+  std::vector<std::vector<uint32_t>> cat_postings_;
   double avgdl_ = 1.0;
   std::unordered_map<std::string, CompressedPosting> inverted_;
 

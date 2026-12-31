@@ -15,6 +15,7 @@ from prismsearch.evolution.curriculum import (
 )
 from prismsearch.rlvr.grpo import run_batched_group_rollouts
 from prismsearch.rlvr.masking import build_masked_trajectory_tensors
+from prismsearch.rlvr.objectives import compute_token_logprobs
 from prismsearch.utils.logging import get_logger
 from prismsearch.utils.repro import (
     append_jsonl_atomic,
@@ -29,7 +30,6 @@ logger = get_logger(__name__)
 def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
     """Run Pass@G diagnosis, self-unlock RFT SFT, and active curriculum export."""
     import torch
-    import torch.nn.functional as F
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -180,7 +180,7 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
                 mask_t = torch.tensor([mask[1:]], dtype=torch.float32, device=model.device)
                 target_ids = input_t[:, 1:]
                 logits = model(input_t).logits[:, :-1, :]
-                nll = -F.log_softmax(logits, dim=-1).gather(-1, target_ids.unsqueeze(-1)).squeeze(-1)
+                nll = -compute_token_logprobs(logits, target_ids)
                 loss = (nll * mask_t).sum() / (mask_t.sum() + 1e-6)
                 (loss / 4.0).backward()
                 tot_loss += loss.item()
