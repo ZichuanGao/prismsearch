@@ -9,8 +9,7 @@ rsync -avz --exclude='data/raw' --exclude='*.so' --exclude='*.psidx' \
   ./prismsearch/ <user>@<gpu-host>:~/prismsearch/
 
 cd ~/prismsearch
-pip install -r requirements-gpu.txt
-make install
+uv sync --extra gpu
 make check
 ```
 

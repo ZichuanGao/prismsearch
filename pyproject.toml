@@ -22,11 +22,11 @@ dependencies = [
 
 [project.optional-dependencies]
 gpu = [
-    "accelerate>=0.30",
-    "peft>=0.11",
-    "sentence-transformers>=2.7",
-    "torch>=2.2",
-    "transformers>=4.42",
+    "accelerate>=1.2.0",
+    "peft>=0.14.0",
+    "sentence-transformers>=3.0.0",
+    "torch>=2.4.0",
+    "transformers>=4.51.0",
 ]
 dev = [
     "mypy>=1.10",
@@ -34,6 +34,18 @@ dev = [
     "rank-bm25>=0.2.2",
     "ruff>=0.6",
     "types-PyYAML>=6.0",
+]
+
+[dependency-groups]
+dev = ["prismsearch[dev]"]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "setup.py" },
+    { file = "src/prismsearch/engine/*.cpp" },
+    { file = "src/prismsearch/engine/*.hpp" },
+    { env = "CXX" },
 ]
 
 [project.scripts]

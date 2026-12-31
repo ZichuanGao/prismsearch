@@ -1,18 +1,20 @@
 SHELL := /bin/bash
-export PATH := $(HOME)/.local/bin:$(PATH)
+export PATH := $(CURDIR)/.venv/bin:$(HOME)/.local/bin:$(PATH)
 
 CXX ?= g++
 UNAME_M := $(shell uname -m)
 SIMD_FLAGS := $(if $(filter x86_64 amd64,$(UNAME_M)),-mavx2 -mfma -mbmi2 -msse4.2,)
 OMP_FLAGS := $(shell echo 'int main(){return 0;}' | $(CXX) -x c++ -fopenmp - -o /tmp/prism_mk_omp 2>/dev/null && rm -f /tmp/prism_mk_omp && echo -fopenmp)
 
-.PHONY: build install test-cpp test-unit test-integration test-all lint typecheck fmt check snapshot bench serve clean
+.PHONY: build sync install test-cpp test-unit test-integration test-all lint typecheck fmt check snapshot bench serve clean
 
 build:
 	./src/prismsearch/engine/build.sh
 
-install:
-	pip3 install --user --no-build-isolation --no-deps -e .
+sync:
+	uv sync
+
+install: sync
 
 test-cpp:
 	$(CXX) -O3 -std=c++17 $(OMP_FLAGS) \

@@ -22,9 +22,13 @@ PrismSearch 将独立自包含的 C++17 检索引擎与多轮可验证奖励强�
 
 基于常规 Python RAG 工具链搭建多轮 Search Agent RLVR 通常面临三个瓶颈：
 
-1. **Rollout 环境吞吐受限。** 纯 Python BM25 在 3 万文档上约 5 QPS，导致 `G = 8` 组采样中环境检索成为主要耗时。PrismSearch 内置进程内 C++17 引擎，结合三路自适应倒排压缩、跨平台 SIMD `uint8` 向量打分（x86-64 `AVX2+FMA` / ARM64 `NEON`）、列式过滤倒排索引、`string_view` 零堆分配摘要与 OpenMP 批检索，在 2 vCPU 上对 155,002 篇文档达到 **1,748.0 QPS**。
-2. **多轮上下文膨胀与黑盒失败。** 4–5 轮交互直接拼接原文会快速撑爆上下文并掩盖真实失败原因。PrismSearch 在引擎层执行查询偏向抽取式摘要（上下文字符数 **-50.7%**），为策略提供显式 `<read>` 聚焦精读动作，并对失败训练轨迹运行离线 5 阶段白盒归因（`E1`–`E5`）。
+1. **Rollout 环境吞吐受限。** 纯 Python BM25 在 3 万文档上约 5 QPS，导致 `G = 8` 组采样中环境检索成为主要耗时。PrismSearch 内置进程内 C++17 引擎，结合三路自适应倒排压缩、跨平台 SIMD `uint8` 向量打分（x86-64 `AVX2+FMA` / ARM64 `NEON`）、列式过滤倒排索引、`string_view` 命中窗口摘要与 OpenMP 批检索，旧版在 2 vCPU 上对 155,002 篇文档达到 **1,748.0 QPS**。
+2. **多轮上下文膨胀与黑盒失败。** 4–5 轮交互直接拼接原文会快速撑爆上下文并掩盖真实失败原因。PrismSearch 在引擎层执行查询偏向抽取式摘要（旧版上下文字符数 **-50.7%**），为策略提供显式 `<read>` 聚焦精读动作，并对失败训练轨迹运行离线 5 阶段白盒归因（`E1`–`E5`）。
 3. **GRPO 零方差死锁与奖励作弊。** 当困难多跳题的 `G` 条采样全错时，组内优势归零、策略无法获得有效梯度。PrismSearch 通过不含标准答案的引擎级现场诊断提示引导同基座模型自解锁，在入 RFT SFT 前执行 User 提示剥离与 `<think>` 口头泄漏正则拒收，并以平滑门控确定性复合奖励消除引用堆砌、参数记忆捷径和重复检索等刷分行为。
+
+## 当前检索实现
+
+[检索链路与参数说明](docs/search-ranking.md) 介绍分字段 BM25F、短语重排、哈希与外部向量的独立权重、中文命中窗口和排名解释。当前引擎写入 v3 快照，加载 v2 时会在内存中重建字段索引。本文中的性能数字均来自旧版引擎。
 
 ## 系统架构
 
@@ -33,13 +37,15 @@ flowchart TB
     subgraph Engine["C++17 检索引擎 (src/prismsearch/engine/)"]
         Codecs["自适应倒排压缩\nD-gap LEB128 / SIMD-BP128 / 64-bit Bitmap\n+ 列式年份/类别过滤倒排表"]
         Vec["跨平台 SIMD uint8 向量引擎\nAVX2+FMA / ARM NEON 代数折叠点积\n+ 选择率自适应路由 (Pre-Filter vs IVF)"]
-        Sum["零分配抽取式摘要器\nstring_view Query-IDF 打分 (-50.7% 字符)\n+ UTF-8 边界安全截断"]
-        Snap["CRC32 二进制快照 (.psidx v2)\n155k 语料 0.64s 冷加载"]
+        Sum["查询偏向抽取式摘要器\n按查询词权重选句\n+ UTF-8 边界安全截断"]
+        Snap["CRC32 二进制快照 (.psidx v3)\n兼容 v2 读取"]
         Exp["离线 5 阶段归因 (E1..E5)\n含 Hop-1 桥接实体 E4 + Hybrid 回放"]
-        Codecs --> Sum
-        Vec --> Sum
-        Codecs -.离线回放.-> Exp
-        Vec -.离线回放.-> Exp
+        Rank["标题与正文 BM25F 召回<br/>可选加权 RRF 融合"]
+        Rerank["候选重排<br/>完整标题、短语与标题词覆盖率"]
+        Codecs --> Rank
+        Vec --> Rank
+        Rank --> Rerank --> Sum
+        Rerank -.按实际窗口回放.-> Exp
     end
 
     subgraph Env["环境抽象与协议 (env/ & rlvr/)"]
@@ -74,12 +80,12 @@ flowchart TB
 | `E1_QUERY_MISS` | 召回层 | 标准支撑文档未进入 Deep-500 候选集 | 拆解多跳桥接实体或切换 `mode="hybrid"` |
 | `E2_FILTER_CUT` | 过滤层 | 无过滤可召回，施加 `filter="..."` 后被淘汰 | 放宽或移除出错的过滤表达式 |
 | `E3_RANK_CUTOFF` | 排序层 | 过滤后进入 Deep-500，但排名落在 `top_k` 之外 | 细化实体关键词或融合词法与向量召回 |
-| `E4_COMPRESS_LOSS` | 摘要层 | 已进入 `top_k`，但答案或 Hop-1 桥接实体被摘要截断且未调 `<read>` | 对该 `doc_id` 调用 `<read>` 聚焦精读 |
-| `E5_REASON_HALLUCINATION` | 推理层 | 全部必要证据均已在 `<obs>` 中出现，最终答案仍错误 | 对照检索原文重新核验实体关系 |
+| `E4_COMPRESS_LOSS` | 摘要层 | 已进入 `top_k`，但搜索与精读片段合起来仍缺答案或桥接实体 | 对该 `doc_id` 调用 `<read>` 聚焦精读 |
+| `E5_REASON_HALLUCINATION` | 推理层 | 文档已返回，规则未检测出片段缺失，仍需人工核验证据是否充分 | 对照检索原文重新核验实体关系 |
 
 ## 实测基准
 
-以下数据均实测于 2 vCPU 云主机（Intel Xeon Gold 6148 @ 2.40 GHz，支持 AVX2/FMA/BMI2，3.6 GB RAM，Ubuntu 22.04，无 GPU），语料为 **155,002** 篇去重 HotpotQA 文档 + 中文时效过滤 OOD 文档。运行 `make bench` 即可完整复现。
+以下数据均实测于 2 vCPU 云主机（Intel Xeon Gold 6148 @ 2.40 GHz，支持 AVX2/FMA/BMI2，3.6 GB RAM，Ubuntu 22.04，无 GPU），语料为 **155,002** 篇去重 HotpotQA 文档 + 中文时效过滤 OOD 文档。此处保留 v2 历史数据。
 
 ### 索引压缩与二进制快照冷启动（155,002 篇文档）
 
@@ -94,8 +100,8 @@ flowchart TB
 
 | 负载类型 | P50 延迟 | P99 延迟 | 吞吐（QPS） | 备注 |
 | :--- | :---: | :---: | :---: | :--- |
-| 单查 BM25 + 摘要 | `1.24 ms` | `3.01 ms` | — | Hop-1 Gold Hit@5: `93.2%`，上下文压缩 **-50.7%** |
-| 单查 Hybrid + 摘要 | `3.46 ms` | `5.54 ms` | — | Hop-1 Gold Hit@5: `86.3%`（默认无卡哈希向量，见下注） |
+| 单查 BM25 + 摘要 | `1.24 ms` | `3.01 ms` | — | Any-support Hit@5: `93.2%`，上下文压缩 **-50.7%** |
+| 单查 Hybrid + 摘要 | `3.46 ms` | `5.54 ms` | — | Any-support Hit@5: `86.3%`（默认无卡哈希向量，见下注） |
 | OpenMP Batch-256（BM25 + 摘要） | — | — | **`1,748.0 QPS`** | 2 vCPU 并发 256 条 Rollout 总耗时 `146.4 ms` |
 | OpenMP Batch-256（Hybrid + 摘要） | — | — | **`563.9 QPS`** | 2 vCPU 并发 256 条 Rollout 总耗时 `454.0 ms` |
 
@@ -107,27 +113,24 @@ flowchart TB
 | PrismSearch 单线程（含摘要） | `1.03 s` | `0.27 ms` | `3,192.9` | **`638.6x`** |
 | PrismSearch OpenMP 双核（含摘要） | `1.03 s` | — | `6,365.5` | **`1,273.1x`** |
 
-> **关于 Hybrid 向量说明**：在无 GPU 环境下，引擎默认采用确定性词哈希 128 维投影保证 `mode="hybrid"` 零依赖可运行；在单卡 GPU 上可通过 `prismsearch embed-corpus` 使用 `intfloat/multilingual-e5-small`（384 维，RTX 4090 约 60 秒编码完 155k 篇，量化后占 `56.8 MB`）获得真实中英双语语义召回。
+> 默认的 128 维词哈希向量只参与词法候选排序。若要使用语义召回，请用同一编码器生成文档向量和查询向量。将 `embeddings_npy` 指向文档矩阵，在 `mode="hybrid"` 下传入 `query_vec`。
 
 ## 安装与快速开始
 
 环境要求：支持 C++17 的编译器（`g++` 或 `clang++`，自动探测 x86-64 `AVX2+FMA`、ARM64 `NEON` 与 `-fopenmp`）及 Python 3.10+。
 
 ```bash
-# 1. 安装 CPU 运行与开发依赖
-pip install -r requirements-dev.txt
+# 1. 使用 uv 同步 Python 3.10 环境、开发依赖并原生编译 C++17 扩展
+uv sync
 
-# 2. 通过 setup.py 原生编译 C++17 扩展（-Wall -Wextra -Werror 零告警）并安装可编辑包
-make install
-
-# 3. 运行全套质量门禁（ruff + mypy src tests + 原生 C++17 单测 + pytest 单元测试）
+# 2. 运行全套质量门禁（ruff + mypy src tests + 原生 C++17 单测 + pytest 单元测试）
 make check
 ```
 
 ### 生成快照、启动 HTTP 沙盒与复现基准
 
 ```bash
-# 生成 155k 二进制快照（.psidx），后续冷启动耗时约 0.64s
+# 根据当前本地语料生成二进制快照（.psidx）
 make snapshot
 
 # 启动 FastAPI 服务（/health /stats /metrics /metrics/prometheus /search /batch_search /read /explain）
@@ -197,9 +200,10 @@ prismsearch/
 │   │   ├── tokenizer.hpp       # 零分配中英双语 string_view 分词、UTF-8 截断与编译期 CRC32
 │   │   ├── posting_codec.hpp   # 三路自适应倒排编码（D-gap / SIMD-BP128 / 64-bit Bitmap）
 │   │   ├── simd_vector.hpp     # AVX2+FMA / ARM NEON / 标量回退 uint8 点积与 IVF 聚类
-│   │   ├── summarizer.hpp      # 零堆分配查询偏向抽取式摘要器
+│   │   ├── ranking.hpp         # 标题匹配、短语重排、加权 RRF 与排名明细
+│   │   ├── summarizer.hpp      # 根据命中位置截取中英文摘要
 │   │   ├── explain.hpp         # 离线 5 阶段失败归因器（E1..E5）
-│   │   ├── search_env.hpp      # 列式过滤元数据、指令级隔离 OpenMP 批处理与 .psidx v2 快照
+│   │   ├── search_env.hpp      # 列式过滤元数据、指令级隔离 OpenMP 批处理与 .psidx v3 快照
 │   │   └── bindings.cpp        # 释放 GIL 的 pybind11 扩展（`prismsearch.engine._core`）
 │   ├── env/                    # SearchEnvClient（InProcess / Http）与 FastAPI 沙盒（/metrics/prometheus）
 │   ├── data/                   # HotpotQA + 中文 OOD 构建脚本与双语向量编码器
@@ -215,7 +219,7 @@ prismsearch/
 
 ## 当前进展与路线图
 
-- [x] 跨平台 C++17 引擎（三路自适应倒排编码、`AVX2+FMA` 与 `ARM NEON` `uint8` 过滤向量检索、列式过滤倒排表、零堆分配摘要、编译期 CRC32 `.psidx` v2 快照、`-Wall -Wextra -Werror` 零告警）
+- [x] 跨平台 C++17 引擎（三路自适应倒排编码、`AVX2+FMA` 与 `ARM NEON` `uint8` 过滤向量检索、列式过滤倒排表、命中窗口摘要、编译期 CRC32 `.psidx` v3 快照、`-Wall -Wextra -Werror` 零告警）
 - [x] `pip install -e .` 原生编译集成（`setup.py`）、PEP 561 类型存根（`_core.pyi`）及全仓 38 个文件 `mypy` 零错误门禁
 - [x] 离线 5 阶段归因（`E1`–`E5`，含 Hop-1 桥接实体截断检测与 Hybrid 回放）
 - [x] 3-Action / 2-Action XML 协议、平滑门控可验证奖励与双重防泄漏 RFT 清洗
