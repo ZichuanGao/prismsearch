@@ -123,3 +123,24 @@ def test_missing_labels_never_enter_the_active_curriculum(tmp_path: Path) -> Non
     assert analysis["needs_review"][0]["review_reason"] == "INSUFFICIENT_EVIDENCE"
     assert analysis["mastered_count"] == 0
     assert export_active_curriculum(analysis, tmp_path / "active.jsonl") == 0
+
+
+def test_blank_causes_do_not_mask_insufficient_evidence_review() -> None:
+    blank = {
+        "question": "Q",
+        "gold_answer": "A",
+        "gold_doc_ids": ["D"],
+        "reward": {"em": 0.0},
+        "explain": {"root_cause": "   "},
+    }
+    insuff = {
+        "question": "Q",
+        "gold_answer": "A",
+        "gold_doc_ids": ["D"],
+        "reward": {"em": 0.0},
+        "explain": {"root_cause": " INSUFFICIENT_EVIDENCE "},
+    }
+    analysis = analyze_pass_at_g({"q": [blank, blank, insuff]})
+    assert analysis["needs_review_count"] == 1
+    assert analysis["needs_review"][0]["review_reason"] == "INSUFFICIENT_EVIDENCE"
+    assert analysis["deadlocked_count"] == 0

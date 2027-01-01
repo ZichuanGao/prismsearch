@@ -120,15 +120,11 @@ def _check_saved_trace(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _review_reason(records: list[dict[str, Any]], passed: int) -> str:
-    causes = Counter(
-        explanation.get("root_cause")
-        for r in records
-        if isinstance(explanation := r.get("explain"), dict) and explanation.get("root_cause")
-    )
+    causes = Counter(cause for r in records if (cause := _diagnosis(r)[0]))
     # A missing document affects the entire question, even if a guess was correct.
     if causes["NOT_IN_CORPUS"]:
         return "NOT_IN_CORPUS"
-    if not records[0]["gold_doc_ids"]:
+    if not records[0].get("gold_doc_ids"):
         return "INSUFFICIENT_EVIDENCE"
     # Review when uncertainty leads or ties for the most frequent diagnosis.
     if not passed and causes and causes["INSUFFICIENT_EVIDENCE"] == max(causes.values()):
