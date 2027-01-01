@@ -162,7 +162,7 @@ def finalize_rollout_record(
     two_action_baseline: bool = False,
     reward_cfg: RewardConfig | None = None,
 ) -> RolloutRecord:
-    """Compute composite reward and run offline trajectory attribution when EM < 1.0."""
+    """Keep answer EM independent from the evidence required for three-action success."""
     rcfg = reward_cfg or RewardConfig()
     rec.observed_doc_ids = sorted(observed)
     rec.reward = compute_verifiable_reward(
@@ -183,13 +183,20 @@ def finalize_rollout_record(
         jaccard_dup_thresh=rcfg.jaccard_dup_thresh,
     )
 
-    if rec.reward.em < 1.0:
+    if rec.reward.em < 1.0 or (not two_action_baseline and not rec.reward.citations_valid):
         er = env_client.explain_trajectory(rec.steps, rec.gold_doc_ids, rec.gold_answer, top_k=top_k)
         rec.explain = {
             "root_cause": er.root_cause,
             "diagnostic_hint": er.diagnostic_hint,
             "doc_traces": er.doc_traces,
         }
+        # A correct answer with poor citations is not a reasoning error. Retain data issues.
+        if rec.reward.em == 1.0 and rec.gold_doc_ids and er.root_cause != "NOT_IN_CORPUS":
+            rec.explain["root_cause"] = "UNGROUNDED_CITATIONS"
+            rec.explain["diagnostic_hint"] = (
+                "Search for evidence for each hop. Cite each supporting document once, "
+                "using only IDs returned in this conversation."
+            )
     return rec
 
 

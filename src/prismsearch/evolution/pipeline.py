@@ -16,6 +16,7 @@ from prismsearch.evolution.curriculum import (
 from prismsearch.rlvr.grpo import run_batched_group_rollouts
 from prismsearch.rlvr.masking import build_masked_trajectory_tensors
 from prismsearch.rlvr.objectives import compute_token_logprobs
+from prismsearch.rlvr.rewards import has_complete_citations
 from prismsearch.rlvr.rollout import RolloutRecord, compact_steps_for_log
 from prismsearch.utils.logging import get_logger
 from prismsearch.utils.repro import (
@@ -100,6 +101,10 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
                         "question": r.question,
                         "gold_answer": r.gold_answer,
                         "gold_doc_ids": r.gold_doc_ids,
+                        "pred_answer": r.pred_answer,
+                        "citations": r.citations,
+                        "observed_doc_ids": r.observed_doc_ids,
+                        "format_valid": r.format_valid,
                         "steps": compact_steps_for_log(r.steps),
                         "reward": dataclasses.asdict(r.reward) if r.reward else {},
                         "explain": r.explain,
@@ -133,7 +138,7 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
 
     rft_path = out_dir / "rft_unlocked_trajectories.jsonl"
     rft_path.unlink(missing_ok=True)
-    unlocked_samples: list[dict[str, Any]] = []
+    unlocked_samples: list[tuple[list[int], list[int]]] = []
     cot_leak_rejected = 0
     for d in analysis["deadlocked"]:
         qa_obj = {
@@ -158,7 +163,11 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
         sample, leaks = select_rft_unlocked_sample(recs, d.get("dominant_cause", ""))
         cot_leak_rejected += leaks
         if sample is not None:
-            unlocked_samples.append(sample)
+            tokens = _rft_training_tokens(tokenizer, sample["messages"], cfg.max_seq_len)
+            if tokens is None:
+                logger.info("Skipping incomplete or over-budget RFT sample %s", sample["qid"])
+                continue
+            unlocked_samples.append(tokens)
             append_jsonl_atomic(rft_path, sample)
 
     logger.info(
@@ -178,12 +187,7 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
         for ep in range(cfg.rft_epochs):
             tot_loss = 0.0
             opt.zero_grad()
-            for idx, s in enumerate(unlocked_samples, 1):
-                ids, mask = build_masked_trajectory_tensors(tokenizer, s["messages"])
-                if len(ids) > cfg.max_seq_len:
-                    ids, mask = ids[: cfg.max_seq_len], mask[: cfg.max_seq_len]
-                if sum(mask[1:]) == 0:
-                    continue
+            for idx, (ids, mask) in enumerate(unlocked_samples, 1):
                 input_t = torch.tensor([ids], dtype=torch.long, device=model.device)
                 mask_t = torch.tensor([mask[1:]], dtype=torch.float32, device=model.device)
                 target_ids = input_t[:, 1:]
@@ -208,6 +212,16 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
     )
 
 
+def _rft_training_tokens(
+    tokenizer: Any, messages: list[dict[str, str]], max_seq_len: int
+) -> tuple[list[int], list[int]] | None:
+    """Preserve the verified final answer and citations instead of training on a prefix."""
+    ids, mask = build_masked_trajectory_tensors(tokenizer, messages)
+    if len(ids) > max_seq_len or not any(mask[1:]):
+        return None
+    return ids, mask
+
+
 def select_rft_unlocked_sample(
     recs: list[RolloutRecord],
     dominant_cause: str,
@@ -220,7 +234,8 @@ def select_rft_unlocked_sample(
             r.reward is not None
             and r.reward.em >= 1.0
             and r.format_valid
-            and r.reward.unobserved_citations == 0
+            and r.reward.citations_valid
+            and has_complete_citations(r.citations, set(r.observed_doc_ids), r.gold_doc_ids)
         ):
             cleaned_msgs, is_clean, _ = strip_diagnostic_hint_for_rft(r.messages, strict_think_check=True)
             if not is_clean:
