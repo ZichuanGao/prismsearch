@@ -541,15 +541,10 @@ class SearchEngine {
     rsp.category = d.category;
 
     if (!focus_query.empty() && d.text.size() > static_cast<size_t>(max_words * 6)) {
-      auto toks = TokenizeBilingual(focus_query);
-      std::vector<std::string> uniq;
-      std::unordered_set<std::string> seen;
-      for (const auto& t : toks) {
-        if (seen.insert(t).second) uniq.push_back(t);
-      }
-      std::vector<float> w(uniq.size(), uniq.empty() ? 1.0f : 1.0f / static_cast<float>(uniq.size()));
+      static const std::unordered_map<std::string, FieldPosting> kEmptyIndex;
+      QueryPlan q(focus_query, built_ ? inverted_ : kEmptyIndex);
       ExtractiveSummarizer summarizer(4, max_words);
-      rsp.content = summarizer.Summarize(d.text, uniq, w);
+      rsp.content = summarizer.Summarize(d.text, q.terms, q.weights);
     } else {
       rsp.content = d.text;
     }
