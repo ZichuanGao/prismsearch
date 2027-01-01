@@ -62,11 +62,9 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
                                    const std::vector<std::string>& gold_doc_ids,
                                    const std::string& gold_answer, size_t top_k) {
   ExplainResult res;
-  std::string ans_low = ToLowerAscii(gold_answer);
+  std::string ans_low = FoldEntityText(gold_answer);
   // A Boolean label in ordinary prose does not establish the requested relation.
   // ContainsSpanSafe already excludes yes/no and true/false.
-  ans_low.erase(0, ans_low.find_first_not_of(" \t\r\n"));
-  if (!ans_low.empty()) ans_low.erase(ans_low.find_last_not_of(" \t\r\n") + 1);
   if (ans_low == "是" || ans_low == "否" || ans_low == "对" || ans_low == "错")
     ans_low.clear();
 
@@ -77,7 +75,7 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
       std::string t = docs[it->second].title;
       size_t par = t.find(" (");
       if (par != std::string::npos && par >= 3) t = t.substr(0, par);
-      gold_titles_low.push_back({gid, ToLowerAscii(t)});
+      gold_titles_low.push_back({gid, FoldEntityText(t)});
     }
   }
 
@@ -102,7 +100,7 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
     }
     tr.in_corpus = true;
     uint32_t glid = it->second;
-    std::string full_low = ToLowerAscii(docs[glid].text);
+    std::string full_low = FoldEntityText(docs[glid].text);
 
     std::vector<std::string> required_spans;
     const bool has_answer_span = ContainsSpanSafe(full_low, ans_low);
@@ -127,9 +125,10 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
         if (st.returned_doc_ids[idx] != gid) continue;
         tr.returned_in_topk = true;
         if (idx >= st.returned_snippets.size()) continue;
-        const auto fragment = ToLowerAscii(st.returned_snippets[idx]);
-        if (fragment.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+        const auto& raw_snippet = st.returned_snippets[idx];
+        if (raw_snippet.find_first_not_of(" \t\r\n") == std::string::npos) continue;
         has_text = true;
+        const auto fragment = FoldEntityText(raw_snippet);
         for (size_t j = 0; j < required_spans.size(); ++j) {
           if (ContainsSpanSafe(fragment, required_spans[j])) observed[j] = true;
         }

@@ -160,39 +160,67 @@ class ExtractiveSummarizer {
     last.assign(q_table.size(), std::string_view::npos);
     float best_score = 0.0f;
     size_t best_begin = 0, best_width = byte_budget;
+    char word_buf[64];
+    char folded[2];
     for (size_t end = 0; end < sent.size();) {
-      const size_t start = end++;
-      const bool ascii = static_cast<unsigned char>(sent[start]) < 0x80;
-      if (ascii) {
-        if (!IsAsciiWordChar(sent[start])) continue;
-        while (end < sent.size() && IsAsciiWordChar(sent[end])) ++end;
-        if (end == start + 1 && std::isalpha(static_cast<unsigned char>(sent[start]))) {
-          if (sent.substr(end, 2) == "++")
-            end += 2;
-          else if (end < sent.size() && sent[end] == '#')
-            ++end;
+      const size_t start = end;
+      uint32_t cp = NextUtf8Codepoint(sent, end);
+      if (IsCombiningDiacritic(cp)) continue;
+      int flen = FoldCodepointToAscii(cp, folded);
+      bool is_word = false;
+      size_t wlen = 0;
+      if (flen > 0 && std::isalnum(static_cast<unsigned char>(folded[0]))) {
+        is_word = true;
+        for (int k = 0; k < flen && wlen < sizeof(word_buf); ++k) word_buf[wlen++] = folded[k];
+        while (end < sent.size()) {
+          size_t next_end = end;
+          uint32_t ncp = NextUtf8Codepoint(sent, next_end);
+          if (IsCombiningDiacritic(ncp)) {
+            end = next_end;
+            continue;
+          }
+          int nflen = FoldCodepointToAscii(ncp, folded);
+          if (nflen > 0 && std::isalnum(static_cast<unsigned char>(folded[0]))) {
+            for (int k = 0; k < nflen && wlen < sizeof(word_buf); ++k) word_buf[wlen++] = folded[k];
+            end = next_end;
+          } else {
+            break;
+          }
         }
-      } else {
-        // Only a complete code point can end a CJK unigram or bigram.
-        while (end < sent.size() && (sent[end] & 0xC0) == 0x80) ++end;
-        if (end - start != 3) continue;
+        if (wlen == 1 && std::isalpha(static_cast<unsigned char>(word_buf[0])) && end < sent.size()) {
+          size_t p1 = end;
+          uint32_t cp1 = NextUtf8Codepoint(sent, p1);
+          char f1[2];
+          if (FoldCodepointToAscii(cp1, f1) == 1 && f1[0] == '#') {
+            word_buf[wlen++] = '#';
+            end = p1;
+          } else if (FoldCodepointToAscii(cp1, f1) == 1 && f1[0] == '+' && p1 < sent.size()) {
+            size_t p2 = p1;
+            uint32_t cp2 = NextUtf8Codepoint(sent, p2);
+            char f2[2];
+            if (FoldCodepointToAscii(cp2, f2) == 1 && f2[0] == '+') {
+              word_buf[wlen++] = '+';
+              word_buf[wlen++] = '+';
+              end = p2;
+            }
+          }
+        }
+      } else if (!IsCjkIdeograph(cp)) {
+        continue;
       }
+
       float score = 0.0f;
       size_t begin = end;
+      std::string_view folded_word(word_buf, wlen);
       for (size_t qi = 0; qi < q_table.size(); ++qi) {
         const auto term = q_table[qi].term;
-        if (term.size() > byte_budget || term.size() > end) continue;
-        const size_t pos = end - term.size();
-        if (ascii) {
-          // The tokenizer folds ASCII query words to lowercase. Match a whole
-          // word even when it directly borders Han characters.
-          if (pos == start &&
-              std::equal(term.begin(), term.end(), sent.begin() + pos,
-                         [](char q, unsigned char c) { return q == std::tolower(c); })) {
-            last[qi] = pos;
+        if (is_word) {
+          if (end - start <= byte_budget && term == folded_word) {
+            last[qi] = start;
           }
-        } else if (sent.substr(pos, term.size()) == term) {
-          last[qi] = pos;
+        } else if (term.size() <= byte_budget && term.size() <= end &&
+                   sent.substr(end - term.size(), term.size()) == term) {
+          last[qi] = end - term.size();
         }
         if (last[qi] != std::string_view::npos && end - last[qi] <= byte_budget) {
           score += q_table[qi].weight;

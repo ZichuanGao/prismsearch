@@ -34,19 +34,7 @@ struct RankingOptions {
 // Preserve stop words and word order here. Posting tokens alone lose both.
 // Match literal phrases on the candidate set, without a corpus-wide positional index.
 inline std::string NormalizePhrase(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  bool pending_space = false;
-  for (unsigned char c : s) {
-    if (c < 128 && (std::isspace(c) || (std::ispunct(c) && c != '+' && c != '#'))) {
-      pending_space = !out.empty();
-      continue;
-    }
-    if (pending_space) out.push_back(' ');
-    pending_space = false;
-    out.push_back(static_cast<char>(c < 128 ? std::tolower(c) : c));
-  }
-  return out;
+  return FoldEntityText(s);
 }
 
 inline bool HasPhrase(const std::string& text, const std::string& phrase) {
@@ -92,7 +80,8 @@ struct QueryPlan {
       phrase = NormalizePhrase(std::string_view(query).substr(start, end - start));
       return !phrase.empty();
     };
-    quoted = extract("\"", "\"") || extract("“", "”") || extract("《", "》");
+    quoted = extract("\"", "\"") || extract("“", "”") || extract("《", "》") ||
+             extract("「", "」") || extract("『", "』") || extract("＂", "＂");
     if (!quoted) phrase = NormalizePhrase(query);
   }
 };
