@@ -28,7 +28,7 @@ from prismsearch.rlvr.protocol import (
 )
 from prismsearch.rlvr.rollout import RolloutRecord, build_search_step_record, finalize_rollout_record
 from prismsearch.utils.logging import get_logger
-from prismsearch.utils.repro import append_jsonl_atomic, seed_everything, write_run_manifest
+from prismsearch.utils.repro import append_jsonl_atomic, seed_everything, verify_or_write_run_manifest
 
 logger = get_logger(__name__)
 
@@ -263,7 +263,25 @@ def run_grpo_training(cfg: GRPOTrainConfig) -> None:
 
     seed_everything(cfg.seed)
     out_dir = resolve_path(cfg.output_dir)
-    write_run_manifest(out_dir, cfg.model_dump(), cfg.seed)
+    grpo_fp = {
+        "model": cfg.model,
+        "init_lora": cfg.init_lora,
+        "train_qa": str(resolve_path(cfg.train_qa)),
+        "two_action_baseline": cfg.two_action_baseline,
+        "group_size": cfg.group_size,
+        "max_turns": cfg.max_turns,
+        "lora_r": cfg.lora_r,
+        "reward": cfg.reward.model_dump(),
+        "engine": cfg.engine.model_dump(),
+    }
+    verify_or_write_run_manifest(
+        out_dir,
+        cfg.model_dump(),
+        cfg.seed,
+        fingerprint=grpo_fp,
+        checkpoint_files=("trainer_state.json", "train_metrics.jsonl"),
+        overwrite=not cfg.resume,
+    )
 
     state_file = out_dir / "trainer_state.json"
     state = (TrainerState.load(state_file) if cfg.resume else None) or TrainerState()

@@ -47,12 +47,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ev = sub.add_parser("eval", help="Run resumable evaluation against an OpenAI-compatible endpoint")
     p_ev.add_argument("--config", default="configs/env.yaml")
     p_ev.add_argument("--qa", default="data/processed/dev_qa.jsonl")
-    p_ev.add_argument("--out-dir", default="runs/eval_3act")
+    p_ev.add_argument(
+        "--out-dir",
+        default=None,
+        help="Output directory (defaults to runs/eval_2act_baseline or runs/eval_3act by mode)",
+    )
     p_ev.add_argument("--num-questions", type=int, default=100)
     p_ev.add_argument("--max-turns", type=int, default=5)
     p_ev.add_argument("--temperature", type=float, default=0.2)
     p_ev.add_argument("--concurrency", type=int, default=4, help="Concurrent evaluation worker threads")
     p_ev.add_argument("--baseline-2act", action="store_true")
+    p_ev.add_argument("--overwrite", action="store_true", help="Discard existing checkpoints in --out-dir")
 
     p_tr = sub.add_parser("train-grpo", help="Train a LoRA policy with multi-turn GRPO")
     p_tr.add_argument("--config", default="configs/grpo_3act.yaml")
@@ -111,15 +116,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         from prismsearch.eval.pilot import run_api_pilot
 
         cfg = load_yaml_config(args.config, EngineConfig)
+        out_dir = args.out_dir or ("runs/eval_2act_baseline" if args.baseline_2act else "runs/eval_3act")
         run_api_pilot(
             engine_cfg=cfg,
             qa_path=args.qa,
-            out_dir=args.out_dir,
+            out_dir=out_dir,
             num_questions=args.num_questions,
             max_turns=args.max_turns,
             temperature=args.temperature,
             two_action_baseline=args.baseline_2act,
             concurrency=args.concurrency,
+            overwrite=args.overwrite,
         )
 
     elif args.command == "train-grpo":

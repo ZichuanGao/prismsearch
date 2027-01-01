@@ -55,8 +55,14 @@ def get_git_commit(repo_dir: Path | None = None) -> str:
         return "untracked"
 
 
-def write_run_manifest(output_dir: str | Path, config_dict: dict[str, Any], seed: int) -> Path:
-    """Write run metadata (commit, hardware, seed, config) to output_dir/run_manifest.json."""
+def write_run_manifest(
+    output_dir: str | Path,
+    config_dict: dict[str, Any],
+    seed: int,
+    *,
+    fingerprint: dict[str, Any] | None = None,
+) -> Path:
+    """Write run metadata (commit, hardware, seed, config, fingerprint) to output_dir/run_manifest.json."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     gpu_name = "none"
@@ -68,7 +74,7 @@ def write_run_manifest(output_dir: str | Path, config_dict: dict[str, Any], seed
     except ImportError:
         pass
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "git_commit": get_git_commit(),
         "seed": seed,
@@ -78,9 +84,52 @@ def write_run_manifest(output_dir: str | Path, config_dict: dict[str, Any], seed
         "gpu": gpu_name,
         "config": config_dict,
     }
+    if fingerprint is not None:
+        manifest["fingerprint"] = fingerprint
     manifest_file = out_path / "run_manifest.json"
     manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return manifest_file
+
+
+def verify_or_write_run_manifest(
+    output_dir: str | Path,
+    config_dict: dict[str, Any],
+    seed: int,
+    *,
+    fingerprint: dict[str, Any] | None = None,
+    checkpoint_files: tuple[str, ...] = (),
+    overwrite: bool = False,
+) -> Path:
+    """Verify existing checkpoint compatibility against run_manifest.json before resuming."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    manifest_file = out_path / "run_manifest.json"
+    eff_fp = json.loads(json.dumps(fingerprint if fingerprint is not None else config_dict))
+
+    existing_ckpts = [out_path / name for name in checkpoint_files if (out_path / name).exists()]
+    if overwrite:
+        for p in existing_ckpts:
+            p.unlink(missing_ok=True)
+    elif existing_ckpts:
+        if not manifest_file.exists():
+            names = ", ".join(p.name for p in existing_ckpts)
+            raise ValueError(
+                f"Output directory '{out_path}' already contains checkpoint(s) ({names}) without "
+                "run_manifest.json. Use a separate output directory or pass overwrite=True."
+            )
+        try:
+            prev = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Corrupted run_manifest.json in '{out_path}'; refusing to resume.") from exc
+        prev_fp = prev.get("fingerprint", prev.get("config"))
+        if prev_fp != eff_fp:
+            raise ValueError(
+                f"Output directory '{out_path}' contains checkpoints from an incompatible run "
+                "(mode, policy/model, dataset, or engine settings differ). "
+                "Use a separate output directory or pass overwrite=True."
+            )
+
+    return write_run_manifest(out_path, config_dict, seed, fingerprint=eff_fp)
 
 
 def load_completed_qids(jsonl_path: str | Path) -> set[str]:
