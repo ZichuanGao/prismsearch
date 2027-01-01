@@ -238,7 +238,12 @@ class ExtractiveSummarizer {
     const size_t padding = (byte_budget - best_width) / 2;
     size_t left = best_begin > padding ? best_begin - padding : 0;
     left = std::min(left, sent.size() - byte_budget);
-    while (left < best_begin && (sent[left] & 0xC0) == 0x80) ++left;
+    while (left < best_begin && (static_cast<unsigned char>(sent[left]) & 0xC0) == 0x80) ++left;
+    while (left < best_begin) {
+      size_t peek = left;
+      if (!IsCombiningDiacritic(NextUtf8Codepoint(sent, peek))) break;
+      left = peek;
+    }
     return SafeUtf8PrefixView(sent.substr(left), byte_budget);
   }
 
