@@ -54,6 +54,7 @@ def test_snapshot_zh_ood_and_self_evolution(tmp_path: Path) -> None:
         "zh_02": [
             '<think>查DeepSeek-R1公司总部。</think><search mode="bm25" filter="year>=2025">DeepSeek-R1 GRPO 总部</search>',
             '<think>查2023杭州亚运会主体育场。</think><search mode="bm25" filter="year>=2023">杭州亚运会 主体育场</search>',
+            '<think>按场馆名称检索。</think><search mode="bm25">杭州奥体中心体育场</search>',
             '<think>精读ZH0008。</think><read doc_id="ZH0008">俗称 大莲花</read>',
             '<think>俗称大莲花。</think><answer cite="ZH0005,ZH0007,ZH0008">大莲花</answer>',
         ],

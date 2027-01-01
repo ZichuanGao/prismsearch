@@ -28,6 +28,7 @@ Example:
 Rules:
 - Keep <think> focused and under 120 words per turn, then emit exactly one action tag.
 - Retrieve supporting evidence before answering rather than guessing from memory.
+- Only read a doc_id returned by a previous search in this conversation.
 - Keep <answer> concise and cite only doc_ids observed in <obs> blocks."""
 
 SYSTEM_PROMPT_2ACT_BASELINE = """You are a search-augmented reasoning assistant.
@@ -50,6 +51,20 @@ SYSTEM_PROMPT_SINGLE_TURN_RAG = """You are a retrieval-augmented question-answer
 Given the retrieved <obs> passages, reason briefly inside <think>...</think> and output your concise final answer with supporting citations inside <answer cite="DOC_ID">concise answer</answer>."""
 
 OFFLINE_HINT_MARKER = "\n[Offline Diagnostic Hint for Training Unlock]:"
+
+
+def format_rollout_question(question: str, hint: str) -> str:
+    """Keep document IDs from old E4 checkpoint hints out of a new conversation."""
+    prompt = f"Question: {question}"
+    if not hint:
+        return prompt
+    if "<read doc_id=" in hint:
+        hint = "Search first, then read a relevant returned document using focused keywords."
+    return (
+        f"{prompt}{OFFLINE_HINT_MARKER} {hint} "
+        "(Apply this search strategy naturally without mentioning any hint or diagnostic note in <think> or <answer>.)"
+    )
+
 
 THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _ATTR_SPAN = r'(?:[^>"\']|"[^"]*"|\'[^\']*\')*'
@@ -170,6 +185,46 @@ def parse_agent_turn(text: str) -> ParsedAction:
     )
 
 
+def can_execute_action(act: ParsedAction, search_ids: set[str], two_action_baseline: bool = False) -> bool:
+    """Only the current trajectory's earlier search hits authorize a read."""
+    if not act.format_valid or act.kind == "invalid":
+        return False
+    return act.kind != "read" or (not two_action_baseline and act.doc_id in search_ids)
+
+
+def _hit_prefix(rank: int, doc_id: str) -> str:
+    return f"[{rank}] {doc_id} | "
+
+
+def reads_have_search_provenance(messages: list[dict[str, str]], steps: list[dict[str, Any]]) -> bool:
+    """Recheck read actions after hint removal, including records from older rollouts."""
+    search_ids: set[str] = set()
+    step_iter = iter(steps)
+    for i, msg in enumerate(messages):
+        if msg["role"] != "assistant":
+            continue
+        act = parse_agent_turn(msg["content"])
+        if not can_execute_action(act, search_ids):
+            return False
+        if act.kind == "answer":
+            return i == len(messages) - 1 and next(step_iter, None) is None
+        step = next(step_iter, None)
+        if not step or step.get("action") != act.kind:
+            return False
+        if act.kind == "read":
+            if step.get("doc_id") != act.doc_id:
+                return False
+        else:
+            # Require both a structured hit and its visible result line in the cleaned conversation.
+            if i + 1 >= len(messages) or messages[i + 1]["role"] != "user":
+                return False
+            obs = messages[i + 1]["content"]
+            for rank, did in enumerate(step.get("returned_doc_ids", []), 1):
+                if "\n" + _hit_prefix(rank, did) in obs:
+                    search_ids.add(did)
+    return False
+
+
 def format_search_obs(search_rsp: Any) -> str:
     """Format a SearchResponseDTO into a <tool_response>-wrapped <obs> block."""
     if not search_rsp.hits:
@@ -184,7 +239,7 @@ def format_search_obs(search_rsp: Any) -> str:
         if h.category:
             meta = f"{meta},{h.category}" if meta else h.category
         meta_str = f" ({meta})" if meta else ""
-        parts.append(f"[{i}] {h.doc_id} | {h.title}{meta_str}: {h.snippet}")
+        parts.append(f"{_hit_prefix(i, h.doc_id)}{h.title}{meta_str}: {h.snippet}")
     parts.append("</obs>")
     inner = "\n".join(parts)
     return f"<tool_response>\n{inner}\n</tool_response>"

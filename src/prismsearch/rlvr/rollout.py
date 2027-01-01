@@ -15,10 +15,11 @@ import httpx
 from prismsearch.config import RewardConfig
 from prismsearch.env.client import SearchEnvClient, SearchResponseDTO
 from prismsearch.rlvr.protocol import (
-    OFFLINE_HINT_MARKER,
     SYSTEM_PROMPT_2ACT_BASELINE,
     SYSTEM_PROMPT_3ACT,
+    can_execute_action,
     format_read_obs,
+    format_rollout_question,
     format_search_obs,
     parse_agent_turn,
     truncate_at_earliest_action_tag,
@@ -209,16 +210,9 @@ def run_multi_turn_rollout(
 ) -> RolloutRecord:
     """Run one multi-turn trajectory against a SearchEnvClient."""
     sys_prompt = SYSTEM_PROMPT_2ACT_BASELINE if two_action_baseline else SYSTEM_PROMPT_3ACT
-    user_msg = f"Question: {qa_item['question']}"
-    if diagnostic_hint:
-        user_msg += (
-            f"{OFFLINE_HINT_MARKER} {diagnostic_hint} "
-            "(Apply this search strategy naturally without mentioning any hint or diagnostic note in <think> or <answer>.)"
-        )
-
     messages = [
         {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": user_msg},
+        {"role": "user", "content": format_rollout_question(qa_item["question"], diagnostic_hint)},
     ]
     rec = RolloutRecord(
         qid=str(qa_item["id"]),
@@ -236,7 +230,7 @@ def run_multi_turn_rollout(
         messages.append({"role": "assistant", "content": assistant_text})
         act = parse_agent_turn(assistant_text)
 
-        if (not act.format_valid) or act.kind == "invalid" or (two_action_baseline and act.kind == "read"):
+        if not can_execute_action(act, observed, two_action_baseline):
             rec.format_valid = False
             break
 
@@ -266,8 +260,6 @@ def run_multi_turn_rollout(
             rr = env_client.read_doc(act.doc_id, act.query, max_words=120)
             obs_text = format_read_obs(rr)
             rec.obs_total_chars += len(obs_text)
-            if rr.found:
-                observed.add(rr.doc_id)
             rec.steps.append(
                 {
                     "action": "read",

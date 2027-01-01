@@ -18,10 +18,11 @@ from prismsearch.rlvr.objectives import (
     compute_token_logprobs,
 )
 from prismsearch.rlvr.protocol import (
-    OFFLINE_HINT_MARKER,
     SYSTEM_PROMPT_2ACT_BASELINE,
     SYSTEM_PROMPT_3ACT,
+    can_execute_action,
     format_read_obs,
+    format_rollout_question,
     format_search_obs,
     parse_agent_turn,
     truncate_at_earliest_action_tag,
@@ -63,13 +64,7 @@ def run_batched_group_rollouts(
     finished_flags: list[bool] = [False] * batch_size
 
     for i, qa in enumerate(qa_items):
-        user_msg = f"Question: {qa['question']}"
         hint = diagnostic_hints[i] if (diagnostic_hints and i < len(diagnostic_hints)) else ""
-        if hint:
-            user_msg += (
-                f"{OFFLINE_HINT_MARKER} {hint} "
-                "(Apply this search strategy naturally without mentioning any hint or diagnostic note in <think> or <answer>.)"
-            )
         records.append(
             RolloutRecord(
                 qid=str(qa["id"]),
@@ -78,7 +73,7 @@ def run_batched_group_rollouts(
                 gold_doc_ids=list(qa["gold_doc_ids"]),
                 messages=[
                     {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": user_msg},
+                    {"role": "user", "content": format_rollout_question(qa["question"], hint)},
                 ],
             )
         )
@@ -129,11 +124,7 @@ def run_batched_group_rollouts(
                 records[rec_idx].messages.append({"role": "assistant", "content": gen_text})
 
                 act = parse_agent_turn(gen_text)
-                if (
-                    (not act.format_valid)
-                    or act.kind == "invalid"
-                    or (two_action_baseline and act.kind == "read")
-                ):
+                if not can_execute_action(act, observed_list[rec_idx], two_action_baseline):
                     records[rec_idx].format_valid = False
                     continue
 
@@ -182,8 +173,6 @@ def run_batched_group_rollouts(
                 rr = env_client.read_doc(did, focus_q, max_words=120)
                 obs_text = format_read_obs(rr)
                 records[rec_idx].obs_total_chars += len(obs_text)
-                if rr.found:
-                    observed_list[rec_idx].add(rr.doc_id)
                 records[rec_idx].steps.append(
                     {
                         "action": "read",
