@@ -87,7 +87,7 @@ def run_api_pilot(
     logger.info(
         "Evaluation (%s, model=%s, concurrency=%d): %d/%d already done, %d pending",
         "2act-baseline" if two_action_baseline else "3act-prismsearch",
-        policy.model,
+        getattr(policy, "model", policy_fp["type"]),
         workers,
         len(done_qids),
         len(qa_list),
@@ -147,7 +147,7 @@ def run_api_pilot(
                     if completed_now % 10 == 0 or completed_now == len(pending_items):
                         logger.info("Progress: %d/%d pending completed", completed_now, len(pending_items))
     finally:
-        usage = policy.usage_snapshot()
+        usage = policy.usage_snapshot() if hasattr(policy, "usage_snapshot") else {}
         if owns_policy:
             policy.close()
         if owns_env:
@@ -192,22 +192,73 @@ def run_api_pilot(
     return summary
 
 
+def _json_safe_value(val: Any, depth: int = 0) -> tuple[bool, Any]:
+    if val is None or isinstance(val, (str, int, float, bool)):
+        return True, val
+    if depth >= 3:
+        return False, None
+    if isinstance(val, (list, tuple)):
+        items = []
+        for item in val:
+            ok, conv = _json_safe_value(item, depth + 1)
+            if not ok:
+                return False, None
+            items.append(conv)
+        return True, items
+    if isinstance(val, dict):
+        mapped: dict[str, Any] = {}
+        for k, item in sorted(val.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(k, str):
+                return False, None
+            ok, conv = _json_safe_value(item, depth + 1)
+            if not ok:
+                return False, None
+            mapped[k] = conv
+        return True, mapped
+    return False, None
+
+
 def _build_policy_fingerprint(policy: Any) -> dict[str, Any]:
     """Extract a JSON-safe identity fingerprint for OpenAICompatiblePolicy or custom test policies."""
+    qualname = (
+        getattr(policy, "__qualname__", None) or f"{type(policy).__module__}.{type(policy).__qualname__}"
+    )
     fp: dict[str, Any] = {
-        "type": f"{type(policy).__module__}.{type(policy).__qualname__}",
+        "type": str(qualname),
         "model": str(getattr(policy, "model", "")),
         "base_url": str(getattr(policy, "base_url", "")),
         "temperature": getattr(policy, "temperature", None),
     }
-    if not isinstance(policy, OpenAICompatiblePolicy) and hasattr(policy, "__dict__"):
-        skip = {"api_key", "prompt_tokens", "completion_tokens", "api_calls", "retries"}
+    if not isinstance(policy, OpenAICompatiblePolicy):
+        skip = {
+            "api_key",
+            "prompt_tokens",
+            "completion_tokens",
+            "api_calls",
+            "retries",
+            "calls",
+            "_lock",
+            "_client",
+            "_owns_client",
+        }
         custom: dict[str, Any] = {}
-        for k, v in sorted(vars(policy).items()):
-            if k.startswith("_") or k in skip or k in fp:
-                continue
-            if isinstance(v, (str, int, float, bool)) or v is None:
-                custom[k] = v
+        if hasattr(policy, "__dict__"):
+            for k, v in sorted(vars(policy).items()):
+                if k.startswith("__") or k in skip or k in fp:
+                    continue
+                ok, conv = _json_safe_value(v)
+                if ok:
+                    custom[k] = conv
+        closure = getattr(policy, "__closure__", None)
+        code = getattr(policy, "__code__", None)
+        if closure and code:
+            for name, cell in zip(code.co_freevars, closure, strict=False):
+                try:
+                    ok, conv = _json_safe_value(cell.cell_contents)
+                except ValueError:
+                    continue
+                if ok:
+                    custom[f"closure.{name}"] = conv
         if custom:
             fp["attrs"] = custom
     return fp

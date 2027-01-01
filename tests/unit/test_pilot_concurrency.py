@@ -224,3 +224,30 @@ def test_shared_out_dir_blocks_cross_mode_or_cross_policy_contamination_unless_o
     parser = _build_parser()
     assert parser.parse_args(["eval"]).out_dir is None
     assert parser.parse_args(["eval", "--baseline-2act"]).baseline_2act is True
+
+    # Closure-based plain function policies sharing out_dir are also distinguished cleanly
+    def _make_closure_policy(ans: str):  # type: ignore[no-untyped-def]
+        def _pol(_msgs: list[dict[str, str]], _turn: int, _qa: dict[str, object]) -> str:
+            return f"<think>Closure.</think><answer>{ans}</answer>"
+
+        return _pol
+
+    closure_out = tmp_path / "closure_eval"
+    res_c1 = run_api_pilot(
+        engine_cfg=EngineConfig(),
+        qa_path=str(qa_path),
+        out_dir=str(closure_out),
+        num_questions=1,
+        policy_override=_make_closure_policy("Chief of Protocol"),
+        env_override=mini_env_client,
+    )
+    assert res_c1["em"] == 1.0
+    with pytest.raises(ValueError, match="incompatible run"):
+        run_api_pilot(
+            engine_cfg=EngineConfig(),
+            qa_path=str(qa_path),
+            out_dir=str(closure_out),
+            num_questions=1,
+            policy_override=_make_closure_policy("wrong"),
+            env_override=mini_env_client,
+        )
