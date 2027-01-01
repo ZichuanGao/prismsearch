@@ -87,7 +87,8 @@ def test_bridge_entity_e4_and_boolean_guard() -> None:
     st_yn.returned_doc_ids = ["B_YN"]
     st_yn.returned_snippets = ["Details follow."]
     er_yn = engine.explain_trajectory([st_yn], ["B_YN"], "no", 5)
-    assert er_yn.root_cause == "E5_REASON_HALLUCINATION"
+    assert er_yn.root_cause == "INSUFFICIENT_EVIDENCE"
+    assert not er_yn.diagnostic_hint
 
 
 def test_binary_snapshot_parity_and_crc(tmp_path: Path) -> None:

@@ -106,10 +106,11 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
         json.dumps(analysis, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     logger.info(
-        "Stage 2: mastered=%d frontier=%d deadlocked=%d | causes=%s",
+        "Stage 2: mastered=%d frontier=%d deadlocked=%d needs_review=%d | causes=%s",
         analysis["mastered_count"],
         analysis["frontier_count"],
         analysis["deadlocked_count"],
+        analysis["needs_review_count"],
         analysis["failure_root_causes"],
     )
 
