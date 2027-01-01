@@ -138,7 +138,9 @@ PYBIND11_MODULE(_core, m) {
            },
            py::arg("doc_id"), py::arg("focus_query") = "", py::arg("max_words") = 120)
       .def("explain_trajectory", &SearchEngine::ExplainTrajectory,
-           py::arg("steps"), py::arg("gold_doc_ids"), py::arg("gold_answer"), py::arg("top_k") = 5)
+           "Replay without the GIL. Keep the index read-only during concurrent calls.",
+           py::arg("steps"), py::arg("gold_doc_ids"), py::arg("gold_answer"), py::arg("top_k") = 5,
+           py::call_guard<py::gil_scoped_release>())
       .def("stats", &SearchEngine::GetStats)
       .def("num_docs", &SearchEngine::NumDocs);
 }
