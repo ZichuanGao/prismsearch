@@ -71,9 +71,9 @@ flowchart TB
     end
 ```
 
-### Five-Stage Offline Failure Prism (`E1`–`E5`)
+### Offline attribution and evidence checks
 
-When a training or evaluation trajectory ends with `EM < 1.0`, the engine replays each step offline against the gold supporting documents and classifies the earliest failing stage:
+When a trajectory ends with `EM < 1.0`, the engine replays searches and reads against the supporting documents. Missing documents take precedence. The engine reports a reasoning failure only when the recorded text contains the expected spans.
 
 | Code | Stage | Detection Rule | Actionable Remedy |
 | :--- | :--- | :--- | :--- |
@@ -81,7 +81,11 @@ When a training or evaluation trajectory ends with `EM < 1.0`, the engine replay
 | `E2_FILTER_CUT` | Filter | Recalled unfiltered, eliminated after applying `filter="..."` | Relax or remove the offending filter expression |
 | `E3_RANK_CUTOFF` | Ranking | Recalled in Deep-500 after filtering, ranked below `top_k` | Tighten entity terms or fuse lexical and dense retrieval |
 | `E4_COMPRESS_LOSS` | Summarization | Returned in `top_k`, but search and read fragments still lack a checkable answer or bridge span | Call `<read doc_id="...">` with focused keywords |
-| `E5_REASON_HALLUCINATION` | Reasoning | Documents returned and no missing span detected, evidence sufficiency still needs checking | Re-verify entity relations against retrieved quotes |
+| `E5_REASON_HALLUCINATION` | Possible reasoning error | Every support has observable spans and the answer is visible | Recheck how the passages support the conclusion |
+| `NOT_IN_CORPUS` | Data | At least one supporting document is absent from the index | Check corpus coverage and document IDs |
+| `INSUFFICIENT_EVIDENCE` | Evidence | Labels or observations cannot establish that the answer was visible, with no specific retrieval or truncation failure | Inspect labels and returned text |
+
+The two data and evidence statuses carry no training hint. Questions flagged for review appear under `needs_review` in `pass_at_g_analysis.json`. These questions bypass self-unlock and active curriculum export.
 
 ## Historical retrieval benchmarks
 

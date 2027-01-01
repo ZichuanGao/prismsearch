@@ -49,6 +49,24 @@ def test_http_server_and_client_parity(mini_env_client: InProcessClient) -> None
         )
         assert exp.root_cause == "E2_FILTER_CUT"
 
+        for ids, answer, cause in [
+            (["absent"], "actress", "NOT_IN_CORPUS"),
+            (["D002"], "no", "INSUFFICIENT_EVIDENCE"),
+            ([], "actress", "INSUFFICIENT_EVIDENCE"),
+        ]:
+            steps = [
+                {
+                    "action": "search",
+                    "query": "Temple",
+                    "returned_doc_ids": ["D002"],
+                    "returned_snippets": ["American actress"],
+                }
+            ]
+            diagnostic = http_client.explain_trajectory(steps, ids, answer)
+            assert diagnostic == mini_env_client.explain_trajectory(steps, ids, answer)
+            assert diagnostic.root_cause == cause
+            assert not diagnostic.diagnostic_hint
+
         # Request validation bounds
         assert tc.post("/batch_search", json={"queries": []}).status_code == 422
         assert tc.post("/search", json={"query": ""}).status_code == 422

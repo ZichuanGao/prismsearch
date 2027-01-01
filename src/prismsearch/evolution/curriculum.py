@@ -23,14 +23,16 @@ def analyze_pass_at_g(
     grouped_rollouts: dict[str, list[dict[str, Any]]],
     em_threshold: float = 0.8,
 ) -> dict[str, Any]:
-    """Bucket queries by Pass@G into mastered, frontier, and deadlocked sets."""
+    """Stratify by Pass@G, keeping data-review cases out of retry and curriculum queues."""
     mastered, frontier, deadlocked = [], [], []
+    needs_review = []
     cause_counter: Counter[str] = Counter()
     total_failed = 0
 
     for qid, recs in grouped_rollouts.items():
         if not recs:
             continue
+        recs = [_check_saved_trace(r) for r in recs]
         group_size = len(recs)
         passed = sum(1 for r in recs if r["reward"]["em"] >= em_threshold)
         pass_rate = passed / group_size
@@ -43,7 +45,11 @@ def analyze_pass_at_g(
             "passed": passed,
             "G": group_size,
         }
-        if pass_rate >= 0.875:
+        review_reason = _review_reason(recs, passed)
+        if review_reason:
+            entry["review_reason"] = review_reason
+            needs_review.append(entry)
+        elif pass_rate >= 0.875:
             mastered.append(entry)
         elif pass_rate > 0.0:
             frontier.append(entry)
@@ -73,12 +79,49 @@ def analyze_pass_at_g(
         "mastered_count": len(mastered),
         "frontier_count": len(frontier),
         "deadlocked_count": len(deadlocked),
+        "needs_review_count": len(needs_review),
         "total_failed_rollouts": total_failed,
         "failure_root_causes": cause_dist,
         "mastered": mastered,
         "frontier": frontier,
         "deadlocked": deadlocked,
+        "needs_review": needs_review,
     }
+
+
+def _check_saved_trace(record: dict[str, Any]) -> dict[str, Any]:
+    """Correct explicit signs of missing or unverifiable evidence in older checkpoints."""
+    explanation = record.get("explain")
+    if not isinstance(explanation, dict):
+        return record
+    traces = explanation.get("doc_traces") or []
+    if any(t.get("in_corpus") is False or t.get("doc_stage_cause") == "NOT_IN_CORPUS" for t in traces):
+        cause = "NOT_IN_CORPUS"
+    elif explanation.get("root_cause") == "E5_REASON_HALLUCINATION" and any(
+        t.get("answer_in_snippet") is False and t.get("doc_stage_cause") == "E5_REASON_HALLUCINATION"
+        for t in traces
+    ):
+        cause = "INSUFFICIENT_EVIDENCE"
+    else:
+        return record
+    return {**record, "explain": {**explanation, "root_cause": cause, "diagnostic_hint": ""}}
+
+
+def _review_reason(records: list[dict[str, Any]], passed: int) -> str:
+    causes = Counter(
+        explanation.get("root_cause")
+        for r in records
+        if isinstance(explanation := r.get("explain"), dict) and explanation.get("root_cause")
+    )
+    # A missing document affects the entire question, even if a guess was correct.
+    if causes["NOT_IN_CORPUS"]:
+        return "NOT_IN_CORPUS"
+    if not records[0]["gold_doc_ids"]:
+        return "INSUFFICIENT_EVIDENCE"
+    # Review when uncertainty leads or ties for the most frequent diagnosis.
+    if not passed and causes and causes["INSUFFICIENT_EVIDENCE"] == max(causes.values()):
+        return "INSUFFICIENT_EVIDENCE"
+    return ""
 
 
 def strip_diagnostic_hint_for_rft(

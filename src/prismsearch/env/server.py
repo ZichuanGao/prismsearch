@@ -125,7 +125,7 @@ class StepItem(BaseModel):
 
 class ExplainRequest(BaseModel):
     steps: list[StepItem] = Field(max_length=64)
-    gold_doc_ids: list[str] = Field(min_length=1, max_length=64)
+    gold_doc_ids: list[str] = Field(max_length=64)
     gold_answer: str = Field(max_length=1024)
     top_k: int = Field(default=5, ge=1, le=500)
 

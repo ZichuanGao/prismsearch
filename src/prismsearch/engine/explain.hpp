@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -62,6 +63,12 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
                                    const std::string& gold_answer, size_t top_k) {
   ExplainResult res;
   std::string ans_low = ToLowerAscii(gold_answer);
+  // A Boolean label in ordinary prose does not establish the requested relation.
+  // ContainsSpanSafe already excludes yes/no and true/false.
+  ans_low.erase(0, ans_low.find_first_not_of(" \t\r\n"));
+  if (!ans_low.empty()) ans_low.erase(ans_low.find_last_not_of(" \t\r\n") + 1);
+  if (ans_low == "是" || ans_low == "否" || ans_low == "对" || ans_low == "错")
+    ans_low.clear();
 
   std::vector<std::pair<std::string, std::string>> gold_titles_low;
   for (const auto& gid : gold_doc_ids) {
@@ -78,13 +85,16 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
   std::vector<std::string> filter_cut_details;
   std::vector<std::string> rank_cutoff_details;
   std::vector<std::string> compress_loss_docs;
-  std::vector<std::string> halluc_docs;
+  bool missing_document = false;
+  bool unverifiable = gold_doc_ids.empty();
+  bool answer_observed = false;
 
   for (const auto& gid : gold_doc_ids) {
     ExplainDocTrace tr;
     tr.gold_doc_id = gid;
     auto it = doc_id_to_lid.find(gid);
     if (it == doc_id_to_lid.end()) {
+      missing_document = true;
       tr.in_corpus = false;
       tr.doc_stage_cause = "NOT_IN_CORPUS";
       res.doc_traces.push_back(tr);
@@ -95,7 +105,8 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
     std::string full_low = ToLowerAscii(docs[glid].text);
 
     std::vector<std::string> required_spans;
-    if (ContainsSpanSafe(full_low, ans_low)) required_spans.push_back(ans_low);
+    const bool has_answer_span = ContainsSpanSafe(full_low, ans_low);
+    if (has_answer_span) required_spans.push_back(ans_low);
     for (const auto& [other_gid, other_title_low] : gold_titles_low) {
       if (other_gid != gid && ContainsSpanSafe(full_low, other_title_low)) {
         required_spans.push_back(other_title_low);
@@ -103,6 +114,7 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
     }
 
     std::string offending_filter;
+    bool has_text = false;
     std::vector<bool> observed(required_spans.size(), false);
     for (const auto& st : steps) {
       if (st.action == "read" && st.doc_id == gid) tr.read_called = true;
@@ -116,6 +128,8 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
         tr.returned_in_topk = true;
         if (idx >= st.returned_snippets.size()) continue;
         const auto fragment = ToLowerAscii(st.returned_snippets[idx]);
+        if (fragment.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+        has_text = true;
         for (size_t j = 0; j < required_spans.size(); ++j) {
           if (ContainsSpanSafe(fragment, required_spans[j])) observed[j] = true;
         }
@@ -136,17 +150,19 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
         offending_filter = st.filter;
     }
 
-    tr.answer_in_snippet = !observed.empty() &&
-                           std::all_of(observed.begin(), observed.end(), [](bool v) { return v; });
+    // The answer, when present, is the first span. Seeing a bridge alone
+    // cannot establish that the answer was visible to the model.
+    tr.answer_in_snippet = has_answer_span && observed.front();
+    answer_observed |= tr.answer_in_snippet;
     if (tr.returned_in_topk) {
-      // Boolean questions can have no directly checkable span. Keep the
-      // existing E5 bucket, but do not assert that evidence was observed.
-      if (tr.answer_in_snippet || required_spans.empty()) {
-        tr.doc_stage_cause = "E5_REASON_HALLUCINATION";
-        halluc_docs.push_back(gid);
-      } else {
+      if (!has_text || required_spans.empty()) {
+        tr.doc_stage_cause = "INSUFFICIENT_EVIDENCE";
+        unverifiable = true;
+      } else if (!std::all_of(observed.begin(), observed.end(), [](bool v) { return v; })) {
         tr.doc_stage_cause = "E4_COMPRESS_LOSS";
         compress_loss_docs.push_back(gid);
+      } else {
+        tr.doc_stage_cause = "EVIDENCE_OBSERVED";
       }
     } else if (!offending_filter.empty() && tr.best_filtered_rank < 0 &&
                tr.deep_filtered_rank < 0) {
@@ -169,7 +185,10 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
     res.doc_traces.push_back(tr);
   }
 
-  if (!compress_loss_docs.empty() && !miss_docs.empty()) {
+  // Preserve all per-document traces. Data issues get no model-facing hint.
+  if (missing_document) {
+    res.root_cause = "NOT_IN_CORPUS";
+  } else if (!compress_loss_docs.empty() && !miss_docs.empty()) {
     res.root_cause = "E4_COMPRESS_LOSS";
     std::ostringstream oss;
     oss << "Retrieved document " << compress_loss_docs[0] << " appeared in Top-" << top_k
@@ -200,16 +219,11 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
         << "Call <read doc_id=\"" << compress_loss_docs[0]
         << "\"> with targeted focus keywords before answering.";
     res.diagnostic_hint = oss.str();
+  } else if (unverifiable || !answer_observed) {
+    res.root_cause = "INSUFFICIENT_EVIDENCE";
   } else {
     res.root_cause = "E5_REASON_HALLUCINATION";
-    std::ostringstream oss;
-    oss << "Supporting documents were returned (";
-    for (size_t i = 0; i < halluc_docs.size(); ++i) {
-      if (i > 0) oss << ",";
-      oss << halluc_docs[i];
-    }
-    oss << "). Check that the visible passages support each relation before answering.";
-    res.diagnostic_hint = oss.str();
+    res.diagnostic_hint = "Check that the visible passages support each relation before answering.";
   }
   return res;
 }
