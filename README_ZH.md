@@ -229,7 +229,7 @@ prismsearch/
 - [x] 3-Action / 2-Action XML 协议、平滑门控可验证奖励与双重防泄漏 RFT 清洗
 - [x] 多线程 429 容错 API 评测器、FastAPI 追踪与 `/metrics/prometheus`、融合交叉熵显存优化及支持抢占断点续训的 LoRA-GRPO 训练器
 - [ ] 基于 `Qwen2.5-3B-Instruct` 与 `multilingual-e5-small` 的单卡 GPU 实训曲线（参见 [docs/gpu_training.md](docs/gpu_training.md)）
-- [ ] 扩展多跳评测基准（2WikiMultiHopQA、MuSiQue）
+- [ ] 扩展多跳 OOD 评测基线（2WikiMultiHopQA 与 2/3/4 跳分层抽样的 MuSiQue；注：单轮 `Any-support Hit@5` 衡量首跳入口召回，而隐去中间桥接实体的组合多跳题需通过多轮 `<search>` / `<read>` 逐步补齐证据）
 
 ## 开源协议
 

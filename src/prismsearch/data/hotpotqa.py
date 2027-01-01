@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,84 @@ def _augment_filter_disambiguation(
     return augmented
 
 
+def musique_hop_bucket(row_id: str) -> str:
+    """Group MuSiQue IDs (e.g. '2hop__...', '3hop1__...', '4hop2__...') into coarse hop strata."""
+    prefix = row_id.split("__", 1)[0] if "__" in row_id else ""
+    for hop in ("2hop", "3hop", "4hop"):
+        if prefix.startswith(hop):
+            return hop
+    return "other"
+
+
+def select_stratified_musique_rows(
+    raw_rows: list[dict[str, Any]],
+    train_q_norm: set[str],
+    target_size: int,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Deterministically sample MuSiQue rows proportionally across 2-hop, 3-hop, and 4-hop strata."""
+    if target_size <= 0:
+        return []
+
+    bucket_order = ("2hop", "3hop", "4hop", "other")
+    buckets: dict[str, list[dict[str, Any]]] = {b: [] for b in bucket_order}
+
+    for row in raw_rows:
+        if not row.get("answerable", True):
+            continue
+        q_str = str(row.get("question", "")).strip()
+        if not q_str or re.sub(r"\s+", " ", q_str.lower()) in train_q_norm:
+            continue
+        sup_titles = {
+            normalize_title(str(p.get("title", "")))
+            for p in row.get("paragraphs", [])
+            if p.get("is_supporting")
+            and normalize_title(str(p.get("title", "")))
+            and str(p.get("paragraph_text", "")).strip()
+        }
+        if len(sup_titles) < 2:
+            continue
+        b = musique_hop_bucket(str(row.get("id", "")))
+        buckets[b].append(row)
+
+    rng = random.Random(seed)
+    for b in bucket_order:
+        rng.shuffle(buckets[b])
+
+    active = [b for b in bucket_order if buckets[b]]
+    total_avail = sum(len(buckets[b]) for b in active)
+    if total_avail == 0:
+        return []
+    if total_avail <= target_size:
+        return [row for b in active for row in buckets[b]]
+
+    exact = {b: target_size * len(buckets[b]) / total_avail for b in active}
+    if target_size < len(active):
+        ranked = sorted(active, key=lambda b: (-exact[b], b))
+        chosen_buckets = set(ranked[:target_size])
+        return [buckets[b][0] for b in active if b in chosen_buckets]
+
+    quotas = {b: max(1, min(len(buckets[b]), int(exact[b]))) for b in active}
+    while sum(quotas.values()) > target_size:
+        over = sorted(
+            (b for b in active if quotas[b] > 1),
+            key=lambda b: (exact[b] - quotas[b], b),
+        )
+        quotas[over[0]] -= 1
+
+    while sum(quotas.values()) < target_size:
+        under = sorted(
+            (b for b in active if quotas[b] < len(buckets[b])),
+            key=lambda b: (-(exact[b] - quotas[b]), b),
+        )
+        quotas[under[0]] += 1
+
+    selected: list[dict[str, Any]] = []
+    for b in active:
+        selected.extend(buckets[b][: quotas[b]])
+    return selected
+
+
 def prepare_hotpotqa_dataset(
     raw_dir: Path | None = None,
     out_dir: Path | None = None,
@@ -89,6 +168,7 @@ def prepare_hotpotqa_dataset(
     ood_2wiki_size: int = 500,
     ood_musique_size: int = 500,
     filter_aug_ratio: float = 0.15,
+    seed: int = 42,
 ) -> dict[str, int]:
     """Build unified deduplicated passage corpus and zero-overlap train/dev/test/OOD splits."""
     root = get_project_root()
@@ -226,49 +306,44 @@ def prepare_hotpotqa_dataset(
                 }
             )
 
-    # MuSiQue-Ans 2-4 hop Held-Out OOD split (never enters train_qa)
+    # MuSiQue-Ans 2-4 hop Held-Out OOD split (stratified across 2hop/3hop/4hop; never enters train_qa)
     ood_musique_qa: list[dict[str, Any]] = []
     musique_path = raw / "musique_ans_v1.0_dev.jsonl"
     if musique_path.exists() and ood_musique_size > 0:
         m_cnt = [0]
         train_q_norm = {re.sub(r"\s+", " ", x["question"].strip().lower()) for x in train_qa}
         with musique_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                if len(ood_musique_qa) >= ood_musique_size:
-                    break
-                if not line.strip():
+            raw_musique = [json.loads(line) for line in fh if line.strip()]
+        sampled_musique = select_stratified_musique_rows(
+            raw_musique, train_q_norm, ood_musique_size, seed=seed
+        )
+        for row in sampled_musique:
+            q_str = str(row["question"]).strip()
+            gold_doc_ids = []
+            gold_titles = []
+            for para in row.get("paragraphs", []):
+                nt = normalize_title(str(para.get("title", "")))
+                text = str(para.get("paragraph_text", "")).strip()
+                if not nt or not text:
                     continue
-                row = json.loads(line)
-                if not row.get("answerable", True):
-                    continue
-                q_str = str(row["question"]).strip()
-                if re.sub(r"\s+", " ", q_str.lower()) in train_q_norm:
-                    continue
-                gold_doc_ids = []
-                gold_titles = []
-                for para in row.get("paragraphs", []):
-                    nt = normalize_title(str(para.get("title", "")))
-                    text = str(para.get("paragraph_text", "")).strip()
-                    if not nt or not text:
-                        continue
-                    did = _register_ood_doc(nt, text, "M", m_cnt)
-                    if para.get("is_supporting") and did not in gold_doc_ids:
-                        gold_doc_ids.append(did)
-                        gold_titles.append(nt)
-                if len(gold_doc_ids) < 2:
-                    continue
-                hop_tag = str(row["id"]).split("__")[0] if "__" in str(row["id"]) else "multihop"
-                ood_musique_qa.append(
-                    {
-                        "id": f"musique_{row['id']}",
-                        "question": q_str,
-                        "answer": str(row["answer"]).strip(),
-                        "type": hop_tag,
-                        "level": "hard",
-                        "gold_doc_ids": gold_doc_ids,
-                        "gold_titles": gold_titles,
-                    }
-                )
+                did = _register_ood_doc(nt, text, "M", m_cnt)
+                if para.get("is_supporting") and did not in gold_doc_ids:
+                    gold_doc_ids.append(did)
+                    gold_titles.append(nt)
+            if len(gold_doc_ids) < 2:
+                continue
+            hop_tag = str(row["id"]).split("__")[0] if "__" in str(row["id"]) else "multihop"
+            ood_musique_qa.append(
+                {
+                    "id": f"musique_{row['id']}",
+                    "question": q_str,
+                    "answer": str(row["answer"]).strip(),
+                    "type": hop_tag,
+                    "level": "hard",
+                    "gold_doc_ids": gold_doc_ids,
+                    "gold_titles": gold_titles,
+                }
+            )
 
     train_aug = _augment_filter_disambiguation(train_qa, doc_by_id, target_ratio=filter_aug_ratio)
     dev_aug = _augment_filter_disambiguation(dev_qa, doc_by_id, target_ratio=filter_aug_ratio)
