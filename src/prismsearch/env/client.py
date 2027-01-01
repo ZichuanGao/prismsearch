@@ -38,6 +38,7 @@ class SearchResponseDTO:
     latency_us: float = 0.0
     route_used: str = ""
     candidates_scored: int = 0
+    query_features: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -119,6 +120,7 @@ class SearchEnvClient(ABC):
 
 
 def _from_cpp_search(rsp: _core.SearchResponse) -> SearchResponseDTO:
+    qf = rsp.query_features
     return SearchResponseDTO(
         hits=[
             SearchHitDTO(
@@ -137,6 +139,20 @@ def _from_cpp_search(rsp: _core.SearchResponse) -> SearchResponseDTO:
         latency_us=float(rsp.latency_us),
         route_used=rsp.route_used,
         candidates_scored=int(rsp.candidates_scored),
+        query_features={
+            "terms": list(qf.terms),
+            "term_weights": [float(w) for w in qf.term_weights],
+            "phrase": qf.phrase,
+            "phrase_quoted": bool(qf.phrase_quoted),
+            "filter_active": bool(qf.filter_active),
+            "filter_min_year": int(qf.filter_min_year) if qf.filter_min_year >= 0 else None,
+            "filter_max_year": int(qf.filter_max_year) if qf.filter_max_year < 999999 else None,
+            "filter_category": qf.filter_category,
+            "candidate_window": int(qf.candidate_window),
+            "lexical_candidates": int(qf.lexical_candidates),
+            "vector_candidates": int(qf.vector_candidates),
+            "fused_candidates": int(qf.fused_candidates),
+        },
     )
 
 
@@ -366,6 +382,7 @@ class HttpClient(SearchEnvClient):
             latency_us=float(data.get("latency_us", 0.0)),
             route_used=str(data.get("route_used", "")),
             candidates_scored=int(data.get("candidates_scored", 0)),
+            query_features=dict(data.get("query_features", {})),
         )
 
     def search(

@@ -135,6 +135,7 @@ def _ser_search(dto: SearchResponseDTO, include_rank_features: bool = False) -> 
         "route_used": dto.route_used,
         "latency_us": round(dto.latency_us, 2),
         "candidates_scored": dto.candidates_scored,
+        **({"query_features": dto.query_features} if include_rank_features else {}),
         "hits": [
             {
                 "doc_id": h.doc_id,

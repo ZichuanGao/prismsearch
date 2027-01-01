@@ -41,11 +41,27 @@ struct SearchHit {
   std::map<std::string, float> rank_features;
 };
 
+struct QueryDiagnostics {
+  std::vector<std::string> terms;
+  std::vector<float> term_weights;
+  std::string phrase;
+  bool phrase_quoted = false;
+  bool filter_active = false;
+  int filter_min_year = -1;
+  int filter_max_year = 999999;
+  std::string filter_category;
+  size_t candidate_window = 0;
+  size_t lexical_candidates = 0;
+  size_t vector_candidates = 0;
+  size_t fused_candidates = 0;
+};
+
 struct SearchResponse {
   std::vector<SearchHit> hits;
   double latency_us = 0.0;
   std::string route_used;
   size_t candidates_scored = 0;
+  QueryDiagnostics query_features;
 };
 
 struct ReadResponse {
@@ -463,11 +479,25 @@ class SearchEngine {
 
     if (top_k == 0) return rsp;
     QueryPlan q(query, inverted_);
+    const FilterSpec fs = ParseFilter(filter_expr);
     const size_t window = CandidateWindow(top_k);
-    auto lanes = Retrieve(q, mode, ParseFilter(filter_expr), query_vec, window);
+    auto lanes = Retrieve(q, mode, fs, query_vec, window);
     rsp.route_used = lanes.route;
     rsp.candidates_scored = lanes.lexical.size() + lanes.vector.size();
     const auto ranked = Rank(q, lanes, true);
+
+    rsp.query_features.terms = q.terms;
+    rsp.query_features.term_weights = q.weights;
+    rsp.query_features.phrase = q.phrase;
+    rsp.query_features.phrase_quoted = q.quoted;
+    rsp.query_features.filter_active = fs.active;
+    rsp.query_features.filter_min_year = fs.min_year;
+    rsp.query_features.filter_max_year = fs.max_year;
+    rsp.query_features.filter_category = fs.category;
+    rsp.query_features.candidate_window = window;
+    rsp.query_features.lexical_candidates = lanes.lexical.size();
+    rsp.query_features.vector_candidates = lanes.vector.size();
+    rsp.query_features.fused_candidates = ranked.size();
 
     ExtractiveSummarizer summarizer(summary_sents, summary_words);
     const size_t keep = std::min(top_k, ranked.size());

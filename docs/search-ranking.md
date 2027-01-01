@@ -65,8 +65,9 @@ RRF 缺失的通道贡献为零。纯词法或回退时 `base_score` 取词法�
 
 ## 如何读诊断字段
 
-- `rank_features` 在进程内和 HTTP 的单查、批查结果中可用，不会拼进模型的观察文本。原始 HTTP 请求体需要带上 `"include_rank_features": true`，新版 Python 客户端已自动添加。两路名次从 1 开始，0 表示未入该路窗口。`lexical_score` 和 `vector_score` 是各路原始分数，`base_score` 与 `final_score` 分别是重排前后分数。
-- `exact_title`、`title_phrase`、`body_phrase`、`phrase_match` 是 0 或 1。`title_coverage` 是标题命中查询词的 IDF 权重占比。
+- `query_features` 与 `rank_features` 在进程内和 HTTP 的单查、批查结果中可用，不会拼进模型的观察文本。原始 HTTP 请求体需要带上 `"include_rank_features": true`，新版 Python 客户端已自动添加。`query_features` 记录分词去重后的 `terms`、归一化 `term_weights`、短语目标 `phrase`（及是否显式加引号 `phrase_quoted`）、过滤条件解析结果和各阶段候选数（`candidate_window`、`lexical_candidates`、`vector_candidates`、`fused_candidates`）。
+- `rank_features` 中两路名次从 1 开始，0 表示未入该路窗口。`lexical_score` 和 `vector_score` 是各路原始分数；混合模式下 `rrf_lexical` 与 `rrf_vector` 之和等于 `base_score`；`final_score` 等于 `base_score × rerank_multiplier`。
+- `exact_title`、`title_phrase`、`body_phrase`、`phrase_match` 是 0 或 1，`phrase_signal` 取对应的 `1 / 0.75 / 0.5 / 0`。`title_coverage` 是标题命中查询词的 IDF 权重占比，`title_matched_terms` 是标题命中的不同查询词个数。多轮 Rollout 步骤及 `records.jsonl` / `stage1_rollouts.jsonl` 会一并持久化每次检索的 `query_features`、候选数、得分与 `returned_rank_features`。
 - `explain_trajectory` 中的 `best_filtered_rank` 和 `best_unfiltered_rank` 采用与实际检索一致的候选窗口和重排逻辑。前者保留过滤，后者去掉过滤。`deep_filtered_rank` 和 `deep_unfiltered_rank` 是扩大到每路最多 500 个候选后、重排前的前 500 名。-1 表示该列表里未出现。跨步骤分别保留最佳名次。回放需使用同一语料、配置、top_k 和查询向量。
 - `answer_in_snippet` 表示在该文档返回的搜索或精读文本中找到了可核对的答案。桥接实体单独命中不会把该字段置为真。`doc_stage_cause` 中的 `EVIDENCE_OBSERVED` 只说明这篇文档应展示的文本均已出现，无法证明整题推理正确。
 

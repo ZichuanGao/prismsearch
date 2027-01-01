@@ -16,6 +16,7 @@ from prismsearch.evolution.curriculum import (
 from prismsearch.rlvr.grpo import run_batched_group_rollouts
 from prismsearch.rlvr.masking import build_masked_trajectory_tensors
 from prismsearch.rlvr.objectives import compute_token_logprobs
+from prismsearch.rlvr.rollout import compact_steps_for_log
 from prismsearch.utils.logging import get_logger
 from prismsearch.utils.repro import (
     append_jsonl_atomic,
@@ -84,6 +85,7 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
                         "question": r.question,
                         "gold_answer": r.gold_answer,
                         "gold_doc_ids": r.gold_doc_ids,
+                        "steps": compact_steps_for_log(r.steps),
                         "reward": dataclasses.asdict(r.reward) if r.reward else {},
                         "explain": r.explain,
                     }

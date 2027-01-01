@@ -26,7 +26,7 @@ from prismsearch.rlvr.protocol import (
     parse_agent_turn,
     truncate_at_earliest_action_tag,
 )
-from prismsearch.rlvr.rollout import RolloutRecord, finalize_rollout_record
+from prismsearch.rlvr.rollout import RolloutRecord, build_search_step_record, finalize_rollout_record
 from prismsearch.utils.logging import get_logger
 from prismsearch.utils.repro import append_jsonl_atomic, seed_everything, write_run_manifest
 
@@ -175,20 +175,7 @@ def run_batched_group_rollouts(
                     records[rec_idx].obs_total_chars += len(obs_text)
                     for h in sr.hits:
                         observed_list[rec_idx].add(h.doc_id)
-                    records[rec_idx].steps.append(
-                        {
-                            "action": "search",
-                            "query": q,
-                            "mode": mode,
-                            "filter": flt,
-                            "doc_id": "",
-                            "latency_us": sr.latency_us,
-                            "route_used": sr.route_used,
-                            "returned_doc_ids": [h.doc_id for h in sr.hits],
-                            "returned_snippets": [h.snippet for h in sr.hits],
-                            "query_vec": qvecs[k],
-                        }
-                    )
+                    records[rec_idx].steps.append(build_search_step_record(q, mode, flt, sr, qvecs[k]))
                     records[rec_idx].messages.append({"role": "user", "content": obs_text})
 
             for rec_idx, did, focus_q in pending_reads:

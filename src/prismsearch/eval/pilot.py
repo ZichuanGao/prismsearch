@@ -11,7 +11,7 @@ from typing import Any
 
 from prismsearch.config import EngineConfig, RewardConfig, resolve_path
 from prismsearch.env.client import SearchEnvClient, build_env_client
-from prismsearch.rlvr.rollout import OpenAICompatiblePolicy, run_multi_turn_rollout
+from prismsearch.rlvr.rollout import OpenAICompatiblePolicy, compact_steps_for_log, run_multi_turn_rollout
 from prismsearch.utils.logging import get_logger
 from prismsearch.utils.repro import (
     append_jsonl_atomic,
@@ -110,6 +110,7 @@ def run_api_pilot(
             "pred": rec.pred_answer,
             "obs_total_chars": rec.obs_total_chars,
             "turns": len(rec.steps),
+            "steps": compact_steps_for_log(rec.steps),
             "reward": dataclasses.asdict(rec.reward) if rec.reward else {},
             "explain": rec.explain,
         }
