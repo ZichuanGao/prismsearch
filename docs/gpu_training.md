@@ -57,6 +57,8 @@ Training metrics are flushed step-by-step to `<output_dir>/train_metrics.jsonl` 
 prismsearch evolve --config configs/self_evolution.yaml
 ```
 
+For each deadlocked question, the pipeline selects the most frequent failure cause, then the most frequent nonempty hint recorded for that cause. Ties use lexical order so reordering the rollouts cannot change the choice. A missing hint stays empty. With no recorded cause, the report shows `UNKNOWN` and supplies no hint.
+
 Resume a second GRPO round on the exported active curriculum starting from `checkpoints/self_evolution/rft_lora`:
 
 ```bash

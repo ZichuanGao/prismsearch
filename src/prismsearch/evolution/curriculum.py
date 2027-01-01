@@ -19,6 +19,20 @@ COT_LEAK_RE = re.compile(
 )
 
 
+def _diagnosis(record: dict[str, Any]) -> tuple[str, str]:
+    explain = record.get("explain")
+    if not isinstance(explain, dict):
+        return "", ""
+    cause = explain.get("root_cause")
+    hint = explain.get("diagnostic_hint")
+    return (cause.strip() if isinstance(cause, str) else "", hint.strip() if isinstance(hint, str) else "")
+
+
+def _most_frequent(counts: Counter[str], default: str = "") -> str:
+    """Break frequency ties lexicographically, independent of rollout order."""
+    return min(counts, key=lambda value: (-counts[value], value), default=default)
+
+
 def analyze_pass_at_g(
     grouped_rollouts: dict[str, list[dict[str, Any]]],
     em_threshold: float = 0.8,
@@ -48,20 +62,18 @@ def analyze_pass_at_g(
         elif pass_rate > 0.0:
             frontier.append(entry)
         else:
-            local_causes: Counter[str] = Counter()
-            sample_hint = ""
-            for r in recs:
-                if r.get("explain"):
-                    local_causes[r["explain"]["root_cause"]] += 1
-                    if not sample_hint:
-                        sample_hint = r["explain"]["diagnostic_hint"]
-            entry["dominant_cause"] = local_causes.most_common(1)[0][0] if local_causes else "E1_QUERY_MISS"
-            entry["diagnostic_hint"] = sample_hint
+            diagnoses = [_diagnosis(r) for r in recs]
+            causes = Counter(cause for cause, _ in diagnoses if cause)
+            dominant = _most_frequent(causes, default="UNKNOWN")
+            hints = Counter(hint for cause, hint in diagnoses if cause == dominant and hint)
+            entry["dominant_cause"] = dominant
+            entry["diagnostic_hint"] = _most_frequent(hints)
             deadlocked.append(entry)
 
         for r in recs:
-            if r["reward"]["em"] < em_threshold and r.get("explain"):
-                cause_counter[r["explain"]["root_cause"]] += 1
+            cause, _ = _diagnosis(r)
+            if r["reward"]["em"] < em_threshold and cause:
+                cause_counter[cause] += 1
                 total_failed += 1
 
     cause_dist = {
