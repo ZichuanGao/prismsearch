@@ -22,7 +22,7 @@ from prismsearch.utils.repro import (
     append_jsonl_atomic,
     load_completed_qids,
     seed_everything,
-    write_run_manifest,
+    verify_or_write_run_manifest,
 )
 
 logger = get_logger(__name__)
@@ -36,7 +36,22 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
 
     seed_everything(cfg.seed)
     out_dir = resolve_path(cfg.output_dir)
-    write_run_manifest(out_dir, cfg.model_dump(), cfg.seed)
+    evo_fp = {
+        "model": cfg.model,
+        "base_lora": cfg.base_lora,
+        "train_qa": str(resolve_path(cfg.train_qa)),
+        "group_size": cfg.group_size,
+        "max_turns": cfg.max_turns,
+        "reward": cfg.reward.model_dump(),
+        "engine": cfg.engine.model_dump(),
+    }
+    verify_or_write_run_manifest(
+        out_dir,
+        cfg.model_dump(),
+        cfg.seed,
+        fingerprint=evo_fp,
+        checkpoint_files=("stage1_rollouts.jsonl",),
+    )
 
     env_client = build_env_client(cfg.engine)
     query_encoder = None
@@ -117,6 +132,7 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
     )
 
     rft_path = out_dir / "rft_unlocked_trajectories.jsonl"
+    rft_path.unlink(missing_ok=True)
     unlocked_samples: list[dict[str, Any]] = []
     cot_leak_rejected = 0
     for d in analysis["deadlocked"]:

@@ -117,3 +117,110 @@ def test_concurrent_pilot_retry_accounting_and_resume(
     assert resumed["num_questions"] == 6
     assert resumed["em"] == 1.0
     assert resumed["token_usage"]["api_calls"] == 0
+
+
+def test_shared_out_dir_blocks_cross_mode_or_cross_policy_contamination_unless_overwritten(
+    tmp_path: Path,
+    mini_env_client: InProcessClient,
+) -> None:
+    import pytest
+
+    from prismsearch.cli import _build_parser
+
+    qa_path = tmp_path / "qa.jsonl"
+    shared_out = tmp_path / "shared_eval"
+    qa_path.write_text(
+        json.dumps(
+            {
+                "id": "Q0",
+                "question": "What diplomatic post did Shirley Temple hold?",
+                "answer": "Chief of Protocol",
+                "gold_doc_ids": ["D002"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class _FakeLocalPolicy:
+        def __init__(self, model: str, answer: str) -> None:
+            self.model = model
+            self.answer = answer
+            self.calls = 0
+
+        def __call__(self, _msgs: list[dict[str, str]], _turn: int, _qa: dict[str, object]) -> str:
+            self.calls += 1
+            return f"<think>Respond.</think><answer>{self.answer}</answer>"
+
+        def usage_snapshot(self) -> dict[str, int]:
+            return {
+                "api_calls": self.calls,
+                "retries": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            }
+
+        def close(self) -> None:
+            pass
+
+    perfect_3act = _FakeLocalPolicy("policy-a", "Chief of Protocol")
+    failing_2act = _FakeLocalPolicy("policy-b", "wrong answer")
+    same_name_failing = _FakeLocalPolicy("policy-a", "wrong answer")
+
+    first = run_api_pilot(
+        engine_cfg=EngineConfig(),
+        qa_path=str(qa_path),
+        out_dir=str(shared_out),
+        num_questions=1,
+        two_action_baseline=False,
+        policy_override=perfect_3act,
+        env_override=mini_env_client,
+    )
+    assert first["em"] == 1.0 and perfect_3act.calls == 1
+    assert first["newly_evaluated"] == 1 and first["resumed_from_checkpoint"] == 0
+
+    # Different mode (2-act vs 3-act) on the same directory must fail fast instead of attributing 1.0 EM
+    with pytest.raises(ValueError, match="incompatible run"):
+        run_api_pilot(
+            engine_cfg=EngineConfig(),
+            qa_path=str(qa_path),
+            out_dir=str(shared_out),
+            num_questions=1,
+            two_action_baseline=True,
+            policy_override=failing_2act,
+            env_override=mini_env_client,
+        )
+    assert failing_2act.calls == 0
+
+    # Even in the same mode with the same model name, a custom fake policy with different behavior must not silently reuse results
+    with pytest.raises(ValueError, match="incompatible run"):
+        run_api_pilot(
+            engine_cfg=EngineConfig(),
+            qa_path=str(qa_path),
+            out_dir=str(shared_out),
+            num_questions=1,
+            two_action_baseline=False,
+            policy_override=same_name_failing,
+            env_override=mini_env_client,
+        )
+
+    # Passing overwrite=True cleanly discards stale records and evaluates the second policy for real
+    overwritten = run_api_pilot(
+        engine_cfg=EngineConfig(),
+        qa_path=str(qa_path),
+        out_dir=str(shared_out),
+        num_questions=1,
+        two_action_baseline=True,
+        overwrite=True,
+        policy_override=failing_2act,
+        env_override=mini_env_client,
+    )
+    assert failing_2act.calls == 1
+    assert overwritten["mode"] == "2act-baseline"
+    assert overwritten["em"] == 0.0
+
+    # CLI defaults separate 3-action and 2-action output directories when --out-dir is omitted
+    parser = _build_parser()
+    assert parser.parse_args(["eval"]).out_dir is None
+    assert parser.parse_args(["eval", "--baseline-2act"]).baseline_2act is True

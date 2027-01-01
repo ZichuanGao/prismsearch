@@ -17,7 +17,7 @@ from prismsearch.utils.repro import (
     append_jsonl_atomic,
     load_completed_qids,
     seed_everything,
-    write_run_manifest,
+    verify_or_write_run_manifest,
 )
 
 logger = get_logger(__name__)
@@ -33,31 +33,50 @@ def run_api_pilot(
     two_action_baseline: bool = False,
     concurrency: int = 4,
     seed: int = 42,
-    policy_override: OpenAICompatiblePolicy | None = None,
+    overwrite: bool = False,
+    policy_override: Any | None = None,
     env_override: SearchEnvClient | None = None,
 ) -> dict[str, Any]:
     """Evaluate an OpenAI-compatible model concurrently with thread-safe JSONL checkpointing."""
     seed_everything(seed)
     workers = max(1, concurrency)
     out_root = resolve_path(out_dir)
-    write_run_manifest(
-        out_root,
-        {
-            "qa_path": qa_path,
-            "num_questions": num_questions,
-            "max_turns": max_turns,
-            "temperature": temperature,
-            "two_action_baseline": two_action_baseline,
-            "concurrency": workers,
-            "engine": engine_cfg.model_dump(),
-        },
-        seed,
-    )
+    resolved_qa = resolve_path(qa_path)
+    owns_policy = policy_override is None
+    policy = policy_override or OpenAICompatiblePolicy(temperature=temperature)
+    policy_fp = _build_policy_fingerprint(policy)
+    mode_name = "2act-baseline" if two_action_baseline else "3act-prismsearch"
+    run_fp = {
+        "mode": mode_name,
+        "two_action_baseline": bool(two_action_baseline),
+        "policy": policy_fp,
+        "qa_path": str(resolved_qa),
+        "max_turns": int(max_turns),
+        "temperature": float(temperature),
+        "engine": engine_cfg.model_dump(),
+    }
+    try:
+        verify_or_write_run_manifest(
+            out_root,
+            {
+                **run_fp,
+                "num_questions": num_questions,
+                "concurrency": workers,
+            },
+            seed,
+            fingerprint=run_fp,
+            checkpoint_files=("records.jsonl",),
+            overwrite=overwrite,
+        )
+    except Exception:
+        if owns_policy and hasattr(policy, "close"):
+            policy.close()
+        raise
+    if overwrite:
+        (out_root / "summary.json").unlink(missing_ok=True)
 
     owns_env = env_override is None
     env_client = env_override or build_env_client(engine_cfg)
-    owns_policy = policy_override is None
-    policy = policy_override or OpenAICompatiblePolicy(temperature=temperature)
 
     with resolve_path(qa_path).open("r", encoding="utf-8") as fh:
         qa_list = [json.loads(line) for line in fh][:num_questions]
@@ -134,11 +153,18 @@ def run_api_pilot(
         if owns_env:
             env_client.close()
 
-    rows = (
-        [json.loads(line) for line in ckpt_jsonl.open("r", encoding="utf-8") if line.strip()]
-        if ckpt_jsonl.exists()
-        else []
-    )
+    target_ids = [str(item["id"]) for item in qa_list]
+    target_set = set(target_ids)
+    by_qid: dict[str, dict[str, Any]] = {}
+    if ckpt_jsonl.exists():
+        with ckpt_jsonl.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    rec_row = json.loads(line)
+                    qid_str = str(rec_row.get("qid", ""))
+                    if qid_str in target_set:
+                        by_qid[qid_str] = rec_row
+    rows = [by_qid[qid] for qid in target_ids if qid in by_qid]
     n = max(1, len(rows))
     causes: Counter[str] = Counter()
     for r in rows:
@@ -146,9 +172,11 @@ def run_api_pilot(
             causes[r["explain"]["root_cause"]] += 1
 
     summary = {
-        "mode": "2act-baseline" if two_action_baseline else "3act-prismsearch",
-        "model": policy.model,
+        "mode": mode_name,
+        "model": getattr(policy, "model", policy_fp["type"]),
         "num_questions": len(rows),
+        "newly_evaluated": len(pending_items),
+        "resumed_from_checkpoint": len(rows) - len(pending_items),
         "em": round(sum(r["reward"]["em"] for r in rows) / n, 4),
         "f1": round(sum(r["reward"]["f1"] for r in rows) / n, 4),
         "avg_citation_reward": round(sum(r["reward"]["r_ev"] for r in rows) / n, 4),
@@ -162,3 +190,24 @@ def run_api_pilot(
     )
     logger.info("Summary: %s", summary)
     return summary
+
+
+def _build_policy_fingerprint(policy: Any) -> dict[str, Any]:
+    """Extract a JSON-safe identity fingerprint for OpenAICompatiblePolicy or custom test policies."""
+    fp: dict[str, Any] = {
+        "type": f"{type(policy).__module__}.{type(policy).__qualname__}",
+        "model": str(getattr(policy, "model", "")),
+        "base_url": str(getattr(policy, "base_url", "")),
+        "temperature": getattr(policy, "temperature", None),
+    }
+    if not isinstance(policy, OpenAICompatiblePolicy) and hasattr(policy, "__dict__"):
+        skip = {"api_key", "prompt_tokens", "completion_tokens", "api_calls", "retries"}
+        custom: dict[str, Any] = {}
+        for k, v in sorted(vars(policy).items()):
+            if k.startswith("_") or k in skip or k in fp:
+                continue
+            if isinstance(v, (str, int, float, bool)) or v is None:
+                custom[k] = v
+        if custom:
+            fp["attrs"] = custom
+    return fp
