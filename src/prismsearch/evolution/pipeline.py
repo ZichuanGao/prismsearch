@@ -16,7 +16,6 @@ from prismsearch.evolution.curriculum import (
 from prismsearch.rlvr.grpo import run_batched_group_rollouts
 from prismsearch.rlvr.masking import build_masked_trajectory_tensors
 from prismsearch.rlvr.objectives import compute_token_logprobs
-from prismsearch.rlvr.protocol import reads_have_search_provenance
 from prismsearch.rlvr.rollout import RolloutRecord, compact_steps_for_log
 from prismsearch.utils.logging import get_logger
 from prismsearch.utils.repro import (
@@ -227,7 +226,7 @@ def select_rft_unlocked_sample(
             if not is_clean:
                 cot_leak_rejected += 1
                 continue
-            if not reads_have_search_provenance(cleaned_msgs, r.steps):
+            if not r.has_search_provenance(cleaned_msgs):
                 continue
             return (
                 {

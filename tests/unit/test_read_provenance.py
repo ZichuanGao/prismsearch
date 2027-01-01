@@ -12,6 +12,7 @@ from prismsearch.env.client import InProcessClient
 from prismsearch.evolution.pipeline import select_rft_unlocked_sample
 from prismsearch.rlvr.grpo import run_batched_group_rollouts
 from prismsearch.rlvr.modeling import run_remote_api_group_rollouts
+from prismsearch.rlvr.protocol import parse_agent_turn
 from prismsearch.rlvr.rollout import run_multi_turn_rollout
 
 QA = {
@@ -76,6 +77,24 @@ def test_batched_read_permissions_are_per_trajectory(mini_env_client: InProcessC
     assert ok.format_valid and ok.reward and ok.reward.r_ev == 1.0
     assert not rejected.format_valid and rejected.observed_doc_ids == ["D001"]
     assert "D002" not in rejected.messages[1]["content"]
+
+
+def test_rft_rechecks_visible_citations_even_without_a_read(mini_env_client: InProcessClient) -> None:
+    rec = run_multi_turn_rollout(mini_env_client, QA, Mock(side_effect=[SEARCH, ANSWER]))
+    assert select_rft_unlocked_sample([rec], "E1_QUERY_MISS")[0] is not None
+    rec.messages[-1]["content"] = ANSWER.replace("D002", "unknown")
+    assert select_rft_unlocked_sample([rec], "E1_QUERY_MISS")[0] is None
+    rec.messages[-1]["content"] = ANSWER
+    rec.messages[3]["content"] = "<tool_response>Empty</tool_response>"
+    assert select_rft_unlocked_sample([rec], "E1_QUERY_MISS")[0] is None
+    rec.messages = rec.messages[:2] + rec.messages[-1:]
+    rec.steps = []
+    assert select_rft_unlocked_sample([rec], "E1_QUERY_MISS")[0] is None
+
+
+def test_reject_ambiguous_document_ids() -> None:
+    assert not parse_agent_turn(READ.replace("doc_id=", 'DOC_ID="unknown" doc_id=')).format_valid
+    assert not parse_agent_turn(ANSWER.replace("cite=", 'cite="ghost" cite=')).format_valid
 
 
 def test_remote_policy_cannot_read_from_hint(mini_env_client: InProcessClient) -> None:

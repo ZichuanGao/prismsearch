@@ -58,7 +58,7 @@ def format_rollout_question(question: str, hint: str) -> str:
     prompt = f"Question: {question}"
     if not hint:
         return prompt
-    if "<read doc_id=" in hint:
+    if re.search(r"<read\b[^>]*\bdoc_id\s*=", hint, re.IGNORECASE):
         hint = "Search first, then read a relevant returned document using focused keywords."
     return (
         f"{prompt}{OFFLINE_HINT_MARKER} {hint} "
@@ -74,11 +74,14 @@ ANSWER_RE = re.compile(rf"<answer(?P<attrs>{_ATTR_SPAN})>(?P<ans>.*?)</answer>",
 ATTR_RE = re.compile(r"""(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 
 
-def _parse_attrs(attr_str: str) -> dict[str, str]:
+def _parse_attrs(attr_str: str) -> dict[str, str] | None:
     out: dict[str, str] = {}
     for k, v_dq, v_sq in ATTR_RE.findall(attr_str):
         val = v_dq if (v_dq != "" or f'{k}=""' in attr_str) else v_sq
-        out[k.strip().lower()] = val.strip()
+        key = k.lower()
+        if key in out:
+            return None
+        out[key] = val.strip()
     return out
 
 
@@ -138,8 +141,11 @@ def parse_agent_turn(text: str) -> ParsedAction:
             return "Trailing text after action tag"
         return empty_msg
 
+    attrs = _parse_attrs(act_m.group("attrs"))
+    if attrs is None:
+        return ParsedAction(kind="invalid", think=think, format_valid=False, error="Duplicate attribute")
+
     if answers:
-        attrs = _parse_attrs(act_m.group("attrs"))
         cite_str = attrs.get("cite", "").strip()
         cites = [c.strip() for c in cite_str.split(",") if c.strip()] if cite_str else []
         ans = act_m.group("ans").strip()
@@ -154,7 +160,6 @@ def parse_agent_turn(text: str) -> ParsedAction:
         )
 
     if searches:
-        attrs = _parse_attrs(act_m.group("attrs"))
         mode = attrs.get("mode", "bm25").strip().lower()
         if mode not in ("bm25", "hybrid"):
             mode = "bm25"
@@ -171,7 +176,6 @@ def parse_agent_turn(text: str) -> ParsedAction:
             error="" if valid else _err("Empty <search>"),
         )
 
-    attrs = _parse_attrs(act_m.group("attrs"))
     doc_id = attrs.get("doc_id", "").strip()
     focus = act_m.group("focus").strip()
     valid = bool(order_ok and trailing_ok and doc_id)
@@ -192,37 +196,8 @@ def can_execute_action(act: ParsedAction, search_ids: set[str], two_action_basel
     return act.kind != "read" or (not two_action_baseline and act.doc_id in search_ids)
 
 
-def _hit_prefix(rank: int, doc_id: str) -> str:
+def search_hit_prefix(rank: int, doc_id: str) -> str:
     return f"[{rank}] {doc_id} | "
-
-
-def reads_have_search_provenance(messages: list[dict[str, str]], steps: list[dict[str, Any]]) -> bool:
-    """Recheck read actions after hint removal, including records from older rollouts."""
-    search_ids: set[str] = set()
-    step_iter = iter(steps)
-    for i, msg in enumerate(messages):
-        if msg["role"] != "assistant":
-            continue
-        act = parse_agent_turn(msg["content"])
-        if not can_execute_action(act, search_ids):
-            return False
-        if act.kind == "answer":
-            return i == len(messages) - 1 and next(step_iter, None) is None
-        step = next(step_iter, None)
-        if not step or step.get("action") != act.kind:
-            return False
-        if act.kind == "read":
-            if step.get("doc_id") != act.doc_id:
-                return False
-        else:
-            # Require both a structured hit and its visible result line in the cleaned conversation.
-            if i + 1 >= len(messages) or messages[i + 1]["role"] != "user":
-                return False
-            obs = messages[i + 1]["content"]
-            for rank, did in enumerate(step.get("returned_doc_ids", []), 1):
-                if "\n" + _hit_prefix(rank, did) in obs:
-                    search_ids.add(did)
-    return False
 
 
 def format_search_obs(search_rsp: Any) -> str:
@@ -239,7 +214,7 @@ def format_search_obs(search_rsp: Any) -> str:
         if h.category:
             meta = f"{meta},{h.category}" if meta else h.category
         meta_str = f" ({meta})" if meta else ""
-        parts.append(f"{_hit_prefix(i, h.doc_id)}{h.title}{meta_str}: {h.snippet}")
+        parts.append(f"{search_hit_prefix(i, h.doc_id)}{h.title}{meta_str}: {h.snippet}")
     parts.append("</obs>")
     inner = "\n".join(parts)
     return f"<tool_response>\n{inner}\n</tool_response>"

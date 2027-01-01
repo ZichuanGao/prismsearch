@@ -22,6 +22,7 @@ from prismsearch.rlvr.protocol import (
     format_rollout_question,
     format_search_obs,
     parse_agent_turn,
+    search_hit_prefix,
     truncate_at_earliest_action_tag,
 )
 from prismsearch.rlvr.rewards import RewardBreakdown, compute_verifiable_reward
@@ -44,6 +45,40 @@ class RolloutRecord:
     format_valid: bool = True
     reward: RewardBreakdown | None = None
     explain: dict[str, Any] | None = None
+
+    def has_search_provenance(self, messages: list[dict[str, str]]) -> bool:
+        """Recheck reads and final citations after hint removal, including records from older rollouts."""
+        search_ids: set[str] = set()
+        step_iter = iter(self.steps)
+        for i, msg in enumerate(messages):
+            if msg["role"] != "assistant":
+                continue
+            act = parse_agent_turn(msg["content"])
+            if not can_execute_action(act, search_ids):
+                return False
+            if act.kind == "answer":
+                return (
+                    i == len(messages) - 1
+                    and next(step_iter, None) is None
+                    and act.answer == self.pred_answer
+                    and act.citations == self.citations
+                    and set(act.citations) <= search_ids
+                )
+            step = next(step_iter, None)
+            if not step or step.get("action") != act.kind or step.get("query") != act.query:
+                return False
+            if act.kind == "read":
+                if step.get("doc_id") != act.doc_id:
+                    return False
+            else:
+                # Require both a structured hit and its visible result line in the cleaned conversation.
+                if i + 1 >= len(messages) or messages[i + 1]["role"] != "user":
+                    return False
+                obs = messages[i + 1]["content"]
+                for rank, did in enumerate(step.get("returned_doc_ids", []), 1):
+                    if "\n" + search_hit_prefix(rank, did) in obs:
+                        search_ids.add(did)
+        return False
 
 
 class OpenAICompatiblePolicy:
