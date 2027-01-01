@@ -16,7 +16,7 @@ from prismsearch.evolution.curriculum import (
 from prismsearch.rlvr.grpo import run_batched_group_rollouts
 from prismsearch.rlvr.masking import build_masked_trajectory_tensors
 from prismsearch.rlvr.objectives import compute_token_logprobs
-from prismsearch.rlvr.rollout import compact_steps_for_log
+from prismsearch.rlvr.rollout import RolloutRecord, compact_steps_for_log
 from prismsearch.utils.logging import get_logger
 from prismsearch.utils.repro import (
     append_jsonl_atomic,
@@ -139,22 +139,11 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
             query_encoder=query_encoder,
             reward_cfg=cfg.reward,
         )
-        recs.sort(key=lambda r: r.reward.total if r.reward else -1.0, reverse=True)
-        for r in recs:
-            if r.reward and r.reward.em >= 1.0 and r.format_valid:
-                cleaned_msgs, is_clean, _ = strip_diagnostic_hint_for_rft(r.messages, strict_think_check=True)
-                if not is_clean:
-                    cot_leak_rejected += 1
-                    continue
-                sample = {
-                    "qid": r.qid,
-                    "cause": d.get("dominant_cause", ""),
-                    "reward": r.reward.total,
-                    "messages": cleaned_msgs,
-                }
-                unlocked_samples.append(sample)
-                append_jsonl_atomic(rft_path, sample)
-                break
+        sample, leaks = select_rft_unlocked_sample(recs, d.get("dominant_cause", ""))
+        cot_leak_rejected += leaks
+        if sample is not None:
+            unlocked_samples.append(sample)
+            append_jsonl_atomic(rft_path, sample)
 
     logger.info(
         "Stage 3: unlocked %d/%d deadlocked queries (rejected CoT leaks=%d)",
@@ -201,3 +190,33 @@ def run_self_evolution(cfg: SelfEvolutionConfig) -> None:
     logger.info(
         "Self-evolution finished: rft_lora=%s | curriculum=%s (%d queries)", rft_ckpt, curr_path, r2_n
     )
+
+
+def select_rft_unlocked_sample(
+    recs: list[RolloutRecord],
+    dominant_cause: str,
+) -> tuple[dict[str, Any] | None, int]:
+    """Pick the highest-reward unlocked trajectory that has grounded citations and no CoT hint leak."""
+    ordered = sorted(recs, key=lambda r: r.reward.total if r.reward else -1.0, reverse=True)
+    cot_leak_rejected = 0
+    for r in ordered:
+        if (
+            r.reward is not None
+            and r.reward.em >= 1.0
+            and r.format_valid
+            and r.reward.unobserved_citations == 0
+        ):
+            cleaned_msgs, is_clean, _ = strip_diagnostic_hint_for_rft(r.messages, strict_think_check=True)
+            if not is_clean:
+                cot_leak_rejected += 1
+                continue
+            return (
+                {
+                    "qid": r.qid,
+                    "cause": dominant_cause,
+                    "reward": r.reward.total,
+                    "messages": cleaned_msgs,
+                },
+                cot_leak_rejected,
+            )
+    return None, cot_leak_rejected
