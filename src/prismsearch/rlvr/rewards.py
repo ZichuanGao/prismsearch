@@ -47,17 +47,17 @@ def compute_em_f1(pred: str, gold: str) -> tuple[float, float]:
 
 
 def compute_citation_f1(cited_ids: list[str], observed_ids: set[str], gold_ids: list[str]) -> float:
-    """Score citations grounded against observed <obs> doc IDs using F1."""
+    """Score citations grounded in <obs>; fabricated unseen or duplicate citations reduce precision."""
     gold_set = set(gold_ids)
-    if not gold_set:
+    raw_cites = [c.strip() for c in cited_ids if c and c.strip()]
+    if not gold_set or not raw_cites:
         return 0.0
-    valid_cites = {c for c in cited_ids if c in observed_ids}
-    if not valid_cites:
+    cited_set = set(raw_cites)
+    grounded_hits = cited_set & observed_ids & gold_set
+    if not grounded_hits:
         return 0.0
-    hit = len(valid_cites & gold_set)
-    if hit == 0:
-        return 0.0
-    prec = hit / len(valid_cites)
+    hit = len(grounded_hits)
+    prec = hit / len(raw_cites)
     rec = hit / len(gold_set)
     return 2.0 * prec * rec / (prec + rec)
 
@@ -114,6 +114,7 @@ class RewardBreakdown:
     c_budget: float
     duplicate_queries: int
     turns: int
+    unobserved_citations: int = 0
 
 
 def compute_verifiable_reward(
@@ -136,6 +137,8 @@ def compute_verifiable_reward(
     """Compute gated composite verifiable reward with smooth citation gating."""
     em, f1 = compute_em_f1(pred_answer, gold_answer)
     r_ans = 0.6 * em + 0.4 * f1
+    raw_cites = [c.strip() for c in cited_doc_ids if c and c.strip()]
+    unobserved_cites = len(set(raw_cites) - observed_doc_ids)
 
     if not format_valid:
         return RewardBreakdown(
@@ -148,6 +151,7 @@ def compute_verifiable_reward(
             c_budget=0.0,
             duplicate_queries=0,
             turns=turns,
+            unobserved_citations=unobserved_cites,
         )
 
     r_fmt = 0.1
@@ -158,7 +162,8 @@ def compute_verifiable_reward(
     turn_pen = max(0, turns - free_turns) * 0.25
     dup_pen = dup_cnt * 0.35
     tok_pen = max(0.0, (obs_total_chars - obs_char_budget) / float(obs_char_budget)) * 0.30
-    c_budget = min(1.0, turn_pen + dup_pen + tok_pen)
+    unobs_pen = (unobserved_cites * 0.25) if lambda_ev > 0.0 else 0.0
+    c_budget = min(1.0, turn_pen + dup_pen + tok_pen + unobs_pen)
 
     total = r_fmt + r_ans + lambda_ev * r_ev - lambda_cost * c_budget
     return RewardBreakdown(
@@ -171,4 +176,5 @@ def compute_verifiable_reward(
         c_budget=round(c_budget, 5),
         duplicate_queries=dup_cnt,
         turns=turns,
+        unobserved_citations=unobserved_cites,
     )
