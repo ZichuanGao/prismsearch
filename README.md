@@ -229,7 +229,7 @@ prismsearch/
 - [x] Strict 3-action & 2-action XML protocol, smooth-gated verifiable reward, and dual anti-leakage RFT filter
 - [x] Concurrent 429-resilient evaluation harness, FastAPI tracing & `/metrics/prometheus`, fused cross-entropy logprobs, and preemption-resumable LoRA-GRPO trainer
 - [ ] Empirical GPU training curves on `Qwen2.5-3B-Instruct` with `multilingual-e5-small` corpus embeddings (see [docs/gpu_training.md](docs/gpu_training.md))
-- [ ] Multi-dataset evaluation expansion (2WikiMultiHopQA, MuSiQue)
+- [ ] Multi-dataset OOD evaluation baselines on 2WikiMultiHopQA and stratified 2/3/4-hop MuSiQue (note: single-turn `Any-support Hit@5` measures Hop-1 entry recall, whereas compositional bridge chains withhold intermediate entities from the surface question and require multi-turn `<search>` / `<read>`)
 
 ## License
 
