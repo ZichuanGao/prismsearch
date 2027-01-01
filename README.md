@@ -73,7 +73,9 @@ flowchart TB
 
 ### Offline attribution and evidence checks
 
-When a trajectory ends with `EM < 1.0`, the engine replays searches and reads against the supporting documents. Missing documents take precedence. The engine reports a reasoning failure only when the recorded text contains the expected spans.
+The engine replays searches and reads after a wrong answer or invalid citations in three-action mode. Missing documents take precedence. The engine reports a reasoning failure only when the recorded text contains the expected spans.
+
+Self-evolution records answer accuracy as `answer_pass_rate`. The grouping metric `pass_rate` and RFT positives require a correct answer, valid formatting and exactly one citation per labeled support, with every cited ID observed in this trajectory. This assumes complete support labels. Partial citation credit and two-action baseline scoring are unchanged. A correct legacy record without `citations_valid` sends the question to `needs_review`.
 
 | Code | Stage | Detection Rule | Actionable Remedy |
 | :--- | :--- | :--- | :--- |
@@ -82,6 +84,7 @@ When a trajectory ends with `EM < 1.0`, the engine replays searches and reads ag
 | `E3_RANK_CUTOFF` | Ranking | Recalled in Deep-500 after filtering, ranked below `top_k` | Tighten entity terms or fuse lexical and dense retrieval |
 | `E4_COMPRESS_LOSS` | Summarization | Returned in `top_k`, but search and read fragments still lack a checkable answer or bridge span | Call `<read doc_id="...">` with focused keywords |
 | `E5_REASON_HALLUCINATION` | Possible reasoning error | Every support has observable spans and the answer is visible | Recheck how the passages support the conclusion |
+| `UNGROUNDED_CITATIONS` | Citations | Correct answer with missing, repeated, unobserved or unrelated citations | Find evidence for each hop and cite each supporting document once |
 | `NOT_IN_CORPUS` | Data | At least one supporting document is absent from the index | Check corpus coverage and document IDs |
 | `INSUFFICIENT_EVIDENCE` | Evidence | Labels or observations cannot establish that the answer was visible, with no specific retrieval or truncation failure | Inspect labels and returned text |
 

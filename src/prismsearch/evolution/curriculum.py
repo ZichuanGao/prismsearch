@@ -48,18 +48,24 @@ def analyze_pass_at_g(
             continue
         recs = [_check_saved_trace(r) for r in recs]
         group_size = len(recs)
-        passed = sum(1 for r in recs if r["reward"]["em"] >= em_threshold)
+        correct = [r for r in recs if r["reward"]["em"] >= em_threshold]
+        # EM alone includes guesses. The evidence flag is set only for valid actions.
+        passed = sum(1 for r in correct if r["reward"].get("citations_valid") is True)
         pass_rate = passed / group_size
         entry: dict[str, Any] = {
             "qid": qid,
             "question": recs[0]["question"],
             "gold_answer": recs[0]["gold_answer"],
             "gold_doc_ids": recs[0]["gold_doc_ids"],
+            "answer_pass_rate": round(len(correct) / group_size, 4),
             "pass_rate": round(pass_rate, 4),
             "passed": passed,
             "G": group_size,
         }
         review_reason = _review_reason(recs, passed)
+        if not review_reason and any("citations_valid" not in r["reward"] for r in correct):
+            # Legacy checkpoints lack raw citations. Never promote or retry on unverifiable wins.
+            review_reason = "UNVERIFIED_CITATIONS"
         if review_reason:
             entry["review_reason"] = review_reason
             needs_review.append(entry)
@@ -78,7 +84,7 @@ def analyze_pass_at_g(
 
         for r in recs:
             cause, _ = _diagnosis(r)
-            if r["reward"]["em"] < em_threshold and cause:
+            if cause and (r["reward"]["em"] < em_threshold or not r["reward"].get("citations_valid")):
                 cause_counter[cause] += 1
                 total_failed += 1
 

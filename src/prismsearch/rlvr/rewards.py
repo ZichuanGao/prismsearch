@@ -46,6 +46,18 @@ def compute_em_f1(pred: str, gold: str) -> tuple[float, float]:
     return em, 2.0 * prec * rec / (prec + rec)
 
 
+def has_complete_citations(cited_ids: list[str], observed_ids: set[str], gold_ids: list[str]) -> bool:
+    """Strict document-level evidence for self-evolution, independent of reward weights."""
+    gold = set(gold_ids)
+    return (
+        bool(gold)
+        and all(g.strip() for g in gold)
+        and len(cited_ids) == len(gold)
+        and {c.strip() for c in cited_ids} == gold
+        and gold <= observed_ids
+    )
+
+
 def compute_citation_f1(cited_ids: list[str], observed_ids: set[str], gold_ids: list[str]) -> float:
     """Score citations grounded in <obs>; fabricated unseen or duplicate citations reduce precision."""
     gold_set = set(gold_ids)
@@ -115,6 +127,7 @@ class RewardBreakdown:
     duplicate_queries: int
     turns: int
     unobserved_citations: int = 0
+    citations_valid: bool = False
 
 
 def compute_verifiable_reward(
@@ -177,4 +190,5 @@ def compute_verifiable_reward(
         duplicate_queries=dup_cnt,
         turns=turns,
         unobserved_citations=unobserved_cites,
+        citations_valid=has_complete_citations(cited_doc_ids, observed_doc_ids, gold_doc_ids),
     )

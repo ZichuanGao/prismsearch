@@ -20,7 +20,7 @@ def test_pass_at_g_stratification_and_curriculum(tmp_path: Path) -> None:
             "question": f"Q-{qid}",
             "gold_answer": "Ans",
             "gold_doc_ids": ["D1", "D2"],
-            "reward": {"em": em},
+            "reward": {"em": em, "citations_valid": em == 1.0},
             "explain": None if em >= 1.0 else {"root_cause": cause, "diagnostic_hint": "Refine query."},
         }
 
