@@ -28,6 +28,7 @@ Example:
 Rules:
 - Keep <think> focused and under 120 words per turn, then emit exactly one action tag.
 - Retrieve supporting evidence before answering rather than guessing from memory.
+- Only read a doc_id returned by a previous search in this conversation.
 - Keep <answer> concise and cite only doc_ids observed in <obs> blocks."""
 
 SYSTEM_PROMPT_2ACT_BASELINE = """You are a search-augmented reasoning assistant.
@@ -51,6 +52,20 @@ Given the retrieved <obs> passages, reason briefly inside <think>...</think> and
 
 OFFLINE_HINT_MARKER = "\n[Offline Diagnostic Hint for Training Unlock]:"
 
+
+def format_rollout_question(question: str, hint: str) -> str:
+    """Keep document IDs from old E4 checkpoint hints out of a new conversation."""
+    prompt = f"Question: {question}"
+    if not hint:
+        return prompt
+    if re.search(r"<read\b[^>]*\bdoc_id\s*=", hint, re.IGNORECASE):
+        hint = "Search first, then read a relevant returned document using focused keywords."
+    return (
+        f"{prompt}{OFFLINE_HINT_MARKER} {hint} "
+        "(Apply this search strategy naturally without mentioning any hint or diagnostic note in <think> or <answer>.)"
+    )
+
+
 THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _ATTR_SPAN = r'(?:[^>"\']|"[^"]*"|\'[^\']*\')*'
 SEARCH_RE = re.compile(rf"<search(?P<attrs>{_ATTR_SPAN})>(?P<query>.*?)</search>", re.DOTALL)
@@ -59,11 +74,14 @@ ANSWER_RE = re.compile(rf"<answer(?P<attrs>{_ATTR_SPAN})>(?P<ans>.*?)</answer>",
 ATTR_RE = re.compile(r"""(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 
 
-def _parse_attrs(attr_str: str) -> dict[str, str]:
+def _parse_attrs(attr_str: str) -> dict[str, str] | None:
     out: dict[str, str] = {}
     for k, v_dq, v_sq in ATTR_RE.findall(attr_str):
         val = v_dq if (v_dq != "" or f'{k}=""' in attr_str) else v_sq
-        out[k.strip().lower()] = val.strip()
+        key = k.lower()
+        if key in out:
+            return None
+        out[key] = val.strip()
     return out
 
 
@@ -123,8 +141,11 @@ def parse_agent_turn(text: str) -> ParsedAction:
             return "Trailing text after action tag"
         return empty_msg
 
+    attrs = _parse_attrs(act_m.group("attrs"))
+    if attrs is None:
+        return ParsedAction(kind="invalid", think=think, format_valid=False, error="Duplicate attribute")
+
     if answers:
-        attrs = _parse_attrs(act_m.group("attrs"))
         cite_str = attrs.get("cite", "").strip()
         cites = [c.strip() for c in cite_str.split(",") if c.strip()] if cite_str else []
         ans = act_m.group("ans").strip()
@@ -139,7 +160,6 @@ def parse_agent_turn(text: str) -> ParsedAction:
         )
 
     if searches:
-        attrs = _parse_attrs(act_m.group("attrs"))
         mode = attrs.get("mode", "bm25").strip().lower()
         if mode not in ("bm25", "hybrid"):
             mode = "bm25"
@@ -156,7 +176,6 @@ def parse_agent_turn(text: str) -> ParsedAction:
             error="" if valid else _err("Empty <search>"),
         )
 
-    attrs = _parse_attrs(act_m.group("attrs"))
     doc_id = attrs.get("doc_id", "").strip()
     focus = act_m.group("focus").strip()
     valid = bool(order_ok and trailing_ok and doc_id)
@@ -168,6 +187,17 @@ def parse_agent_turn(text: str) -> ParsedAction:
         format_valid=valid,
         error="" if valid else _err("Missing doc_id in <read>"),
     )
+
+
+def can_execute_action(act: ParsedAction, search_ids: set[str], two_action_baseline: bool = False) -> bool:
+    """Only the current trajectory's earlier search hits authorize a read."""
+    if not act.format_valid or act.kind == "invalid":
+        return False
+    return act.kind != "read" or (not two_action_baseline and act.doc_id in search_ids)
+
+
+def search_hit_prefix(rank: int, doc_id: str) -> str:
+    return f"[{rank}] {doc_id} | "
 
 
 def format_search_obs(search_rsp: Any) -> str:
@@ -184,7 +214,7 @@ def format_search_obs(search_rsp: Any) -> str:
         if h.category:
             meta = f"{meta},{h.category}" if meta else h.category
         meta_str = f" ({meta})" if meta else ""
-        parts.append(f"[{i}] {h.doc_id} | {h.title}{meta_str}: {h.snippet}")
+        parts.append(f"{search_hit_prefix(i, h.doc_id)}{h.title}{meta_str}: {h.snippet}")
     parts.append("</obs>")
     inner = "\n".join(parts)
     return f"<tool_response>\n{inner}\n</tool_response>"

@@ -82,7 +82,7 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
   std::vector<std::string> miss_docs;
   std::vector<std::string> filter_cut_details;
   std::vector<std::string> rank_cutoff_details;
-  std::vector<std::string> compress_loss_docs;
+  bool compression_loss = false;
   bool missing_document = false;
   bool unverifiable = gold_doc_ids.empty();
   bool answer_observed = false;
@@ -159,7 +159,7 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
         unverifiable = true;
       } else if (!std::all_of(observed.begin(), observed.end(), [](bool v) { return v; })) {
         tr.doc_stage_cause = "E4_COMPRESS_LOSS";
-        compress_loss_docs.push_back(gid);
+        compression_loss = true;
       } else {
         tr.doc_stage_cause = "EVIDENCE_OBSERVED";
       }
@@ -187,14 +187,11 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
   // Preserve all per-document traces. Data issues get no model-facing hint.
   if (missing_document) {
     res.root_cause = "NOT_IN_CORPUS";
-  } else if (!compress_loss_docs.empty() && !miss_docs.empty()) {
+  } else if (compression_loss && !miss_docs.empty()) {
     res.root_cause = "E4_COMPRESS_LOSS";
-    std::ostringstream oss;
-    oss << "Retrieved document " << compress_loss_docs[0] << " appeared in Top-" << top_k
-        << ", but its compressed snippet omitted key bridge entity details needed for the next hop. "
-        << "Call <read doc_id=\"" << compress_loss_docs[0]
-        << "\"> with targeted focus keywords first, then search the discovered bridge entity.";
-    res.diagnostic_hint = oss.str();
+    res.diagnostic_hint =
+        "A snippet omitted bridge details. Search first, then read a relevant returned document "
+        "with focused keywords and search for the discovered bridge entity.";
   } else if (!miss_docs.empty()) {
     res.root_cause = "E1_QUERY_MISS";
     std::ostringstream oss;
@@ -210,14 +207,11 @@ ExplainResult RunExplainTrajectory(const std::vector<DocRecord>& docs,
     res.root_cause = "E3_RANK_CUTOFF";
     res.diagnostic_hint = "A relevant supporting document ranked at " + rank_cutoff_details[0] +
                           ". Refine the query with more specific entity keywords or switch to mode=\"hybrid\".";
-  } else if (!compress_loss_docs.empty()) {
+  } else if (compression_loss) {
     res.root_cause = "E4_COMPRESS_LOSS";
-    std::ostringstream oss;
-    oss << "Retrieved document " << compress_loss_docs[0] << " appeared in Top-" << top_k
-        << ", but its compressed snippet truncated the exact answer details. "
-        << "Call <read doc_id=\"" << compress_loss_docs[0]
-        << "\"> with targeted focus keywords before answering.";
-    res.diagnostic_hint = oss.str();
+    res.diagnostic_hint =
+        "A snippet omitted key details. Search first, then read a relevant returned document "
+        "with focused keywords before answering.";
   } else if (unverifiable || !answer_observed) {
     res.root_cause = "INSUFFICIENT_EVIDENCE";
   } else {

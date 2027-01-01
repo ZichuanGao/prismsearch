@@ -241,6 +241,8 @@ def select_rft_unlocked_sample(
             if not is_clean:
                 cot_leak_rejected += 1
                 continue
+            if not r.has_search_provenance(cleaned_msgs):
+                continue
             return (
                 {
                     "qid": r.qid,

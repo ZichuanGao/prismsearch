@@ -221,8 +221,14 @@ def test_rft_selection_rejects_trajectories_with_unobserved_citations() -> None:
             pred_answer="Paris",
             citations=cites,
             observed_doc_ids=sorted(obs),
+            steps=[{"action": "search", "query": "France capital", "returned_doc_ids": sorted(obs)}],
             messages=[
                 {"role": "user", "content": "Question: Capital of France?"},
+                {"role": "assistant", "content": "<think>Check.</think><search>France capital</search>"},
+                {
+                    "role": "user",
+                    "content": "<tool_response>\n<obs>\n[1] D001 | Paris: France\n</obs>\n</tool_response>",
+                },
                 {
                     "role": "assistant",
                     "content": f'<think>Found it.</think><answer cite="{",".join(cites)}">Paris</answer>',

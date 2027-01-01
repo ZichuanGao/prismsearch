@@ -78,7 +78,8 @@ def test_bridge_entity_e4_and_boolean_guard() -> None:
     st.returned_snippets = [h.snippet for h in sr.hits]
     er = engine.explain_trajectory([st], ["B_HOP1", "B_HOP2"], "Proxima", 5)
     assert er.root_cause == "E4_COMPRESS_LOSS"
-    assert '<read doc_id="B_HOP1">' in er.diagnostic_hint
+    assert "B_HOP1" not in er.diagnostic_hint and "B_HOP2" not in er.diagnostic_hint
+    assert "Search first" in er.diagnostic_hint and "bridge" in er.diagnostic_hint
 
     st_yn = _core.TrajectoryStep()
     st_yn.action = "search"

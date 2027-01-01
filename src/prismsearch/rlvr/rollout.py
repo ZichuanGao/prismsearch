@@ -15,12 +15,14 @@ import httpx
 from prismsearch.config import RewardConfig
 from prismsearch.env.client import SearchEnvClient, SearchResponseDTO
 from prismsearch.rlvr.protocol import (
-    OFFLINE_HINT_MARKER,
     SYSTEM_PROMPT_2ACT_BASELINE,
     SYSTEM_PROMPT_3ACT,
+    can_execute_action,
     format_read_obs,
+    format_rollout_question,
     format_search_obs,
     parse_agent_turn,
+    search_hit_prefix,
     truncate_at_earliest_action_tag,
 )
 from prismsearch.rlvr.rewards import RewardBreakdown, compute_verifiable_reward
@@ -43,6 +45,40 @@ class RolloutRecord:
     format_valid: bool = True
     reward: RewardBreakdown | None = None
     explain: dict[str, Any] | None = None
+
+    def has_search_provenance(self, messages: list[dict[str, str]]) -> bool:
+        """Recheck reads and final citations after hint removal, including records from older rollouts."""
+        search_ids: set[str] = set()
+        step_iter = iter(self.steps)
+        for i, msg in enumerate(messages):
+            if msg["role"] != "assistant":
+                continue
+            act = parse_agent_turn(msg["content"])
+            if not can_execute_action(act, search_ids):
+                return False
+            if act.kind == "answer":
+                return (
+                    i == len(messages) - 1
+                    and next(step_iter, None) is None
+                    and act.answer == self.pred_answer
+                    and act.citations == self.citations
+                    and set(act.citations) <= search_ids
+                )
+            step = next(step_iter, None)
+            if not step or step.get("action") != act.kind or step.get("query") != act.query:
+                return False
+            if act.kind == "read":
+                if step.get("doc_id") != act.doc_id:
+                    return False
+            else:
+                # Require both a structured hit and its visible result line in the cleaned conversation.
+                if i + 1 >= len(messages) or messages[i + 1]["role"] != "user":
+                    return False
+                obs = messages[i + 1]["content"]
+                for rank, did in enumerate(step.get("returned_doc_ids", []), 1):
+                    if "\n" + search_hit_prefix(rank, did) in obs:
+                        search_ids.add(did)
+        return False
 
 
 class OpenAICompatiblePolicy:
@@ -216,16 +252,9 @@ def run_multi_turn_rollout(
 ) -> RolloutRecord:
     """Run one multi-turn trajectory against a SearchEnvClient."""
     sys_prompt = SYSTEM_PROMPT_2ACT_BASELINE if two_action_baseline else SYSTEM_PROMPT_3ACT
-    user_msg = f"Question: {qa_item['question']}"
-    if diagnostic_hint:
-        user_msg += (
-            f"{OFFLINE_HINT_MARKER} {diagnostic_hint} "
-            "(Apply this search strategy naturally without mentioning any hint or diagnostic note in <think> or <answer>.)"
-        )
-
     messages = [
         {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": user_msg},
+        {"role": "user", "content": format_rollout_question(qa_item["question"], diagnostic_hint)},
     ]
     rec = RolloutRecord(
         qid=str(qa_item["id"]),
@@ -243,7 +272,7 @@ def run_multi_turn_rollout(
         messages.append({"role": "assistant", "content": assistant_text})
         act = parse_agent_turn(assistant_text)
 
-        if (not act.format_valid) or act.kind == "invalid" or (two_action_baseline and act.kind == "read"):
+        if not can_execute_action(act, observed, two_action_baseline):
             rec.format_valid = False
             break
 
@@ -273,8 +302,6 @@ def run_multi_turn_rollout(
             rr = env_client.read_doc(act.doc_id, act.query, max_words=120)
             obs_text = format_read_obs(rr)
             rec.obs_total_chars += len(obs_text)
-            if rr.found:
-                observed.add(rr.doc_id)
             rec.steps.append(
                 {
                     "action": "read",
