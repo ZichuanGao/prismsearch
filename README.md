@@ -59,7 +59,7 @@ flowchart TB
     end
 
     subgraph Train["RLVR & Self-Evolution (rlvr/ & evolution/)"]
-        GRPO["Resumable LoRA-GRPO Trainer\nLockstep Rollout + Fused Cross-Entropy Logprobs\nCumulative-Prefix Obs Masking\nClip-Higher [0.80, 1.28] + Dr.GRPO Norm"]
+        GRPO["Resumable LoRA-GRPO Trainer\nLockstep Rollout + Fused Cross-Entropy Logprobs\nCumulative-Prefix Obs Masking\nClip-Higher [0.80, 1.28] + DAPO / Dr.GRPO Norm"]
         Curr["Pass@G Stratification\nMastered / Frontier / Deadlocked"]
         Evo["Self-Unlock & Masked RFT\nUser Hint Strip + CoT Leak Rejection\n-> Active Frontier Curriculum"]
         Rew --> GRPO

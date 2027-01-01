@@ -59,7 +59,7 @@ flowchart TB
     end
 
     subgraph Train["RLVR 与自进化 (rlvr/ & evolution/)"]
-        GRPO["可断点续训 LoRA-GRPO 训练器\n左填充批生成 + 融合交叉熵对数概率\n累积前缀 Obs Token Masking\nClip-Higher [0.80, 1.28] + Dr.GRPO 归一化"]
+        GRPO["可断点续训 LoRA-GRPO 训练器\n左填充批生成 + 融合交叉熵对数概率\n累积前缀 Obs Token Masking\nClip-Higher [0.80, 1.28] + DAPO / Dr.GRPO 双归一化"]
         Curr["Pass@G 难度分层\nMastered / Frontier / Deadlocked"]
         Evo["纯自解锁与掩码 RFT\nUser 提示剥离 + CoT 泄漏拒收\n-> 活跃前沿课程"]
         Rew --> GRPO

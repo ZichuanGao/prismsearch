@@ -56,3 +56,7 @@ def test_stratified_musique_sampling_covers_all_hop_strata_even_when_sorted() ->
     assert counts["2hop"] == 20
     assert counts["3hop"] == 12
     assert counts["4hop"] == 8
+
+    # Prefix slices used by `prismsearch eval --num-questions K` must also cover multiple hop strata.
+    prefix_counts = Counter(musique_hop_bucket(r["id"]) for r in sampled_a[:15])
+    assert len(prefix_counts) >= 2 and prefix_counts["2hop"] < 15

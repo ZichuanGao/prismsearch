@@ -156,6 +156,8 @@ def select_stratified_musique_rows(
     selected: list[dict[str, Any]] = []
     for b in active:
         selected.extend(buckets[b][: quotas[b]])
+    # Interleave strata deterministically so any prefix slice [:num_questions] stays stratified.
+    rng.shuffle(selected)
     return selected
 
 

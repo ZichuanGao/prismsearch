@@ -1,14 +1,16 @@
-"""GRPO/DAPO mathematical objectives, multi-prompt accumulation scaling, and trainer state."""
+"""GRPO, DAPO token-level, and Dr.GRPO unbiased mathematical objectives and trainer state."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
+
+LossNormMode = Literal["dapo_token", "dr_grpo"]
 
 
 @dataclass
@@ -41,16 +43,37 @@ class TrainerState:
 def compute_group_advantages_np(
     rewards: npt.NDArray[np.float32],
     eps: float = 1e-6,
+    normalize_std: bool = True,
 ) -> tuple[npt.NDArray[np.float32], bool]:
-    """Return group-normalized advantages and a boolean flag indicating non-zero variance."""
+    """Return group advantages and a boolean flag indicating non-zero variance.
+
+    When `normalize_std=True` (standard GRPO / DAPO), divides by group std.
+    When `normalize_std=False` (Dr.GRPO, Liu et al., 2025), uses mean-centered `(R - mean(R))`
+    without difficulty-dependent std scaling while still filtering zero-variance groups.
+    """
     if rewards.size < 2:
         return np.zeros_like(rewards, dtype=np.float32), False
     std = float(np.std(rewards, ddof=1))
     if std < eps:
         return np.zeros_like(rewards, dtype=np.float32), False
     mean = float(np.mean(rewards))
-    adv = ((rewards - mean) / (std + eps)).astype(np.float32)
+    if normalize_std:
+        adv = ((rewards - mean) / (std + eps)).astype(np.float32)
+    else:
+        adv = (rewards - mean).astype(np.float32)
     return adv, True
+
+
+def compute_grpo_loss_denominator(
+    total_group_tokens: float,
+    loss_norm: LossNormMode = "dapo_token",
+    group_size: int = 8,
+    max_tokens_budget: int = 512,
+) -> float:
+    """Return token-loss denominator for DAPO (`sum |o_i|`) or Dr.GRPO (`G * L_max`)."""
+    if loss_norm == "dr_grpo":
+        return float(max(1, group_size * max_tokens_budget))
+    return float(max(1.0, total_group_tokens))
 
 
 def compute_accum_group_scale(num_valid_groups: int) -> float:
@@ -69,7 +92,7 @@ def compute_grpo_clipped_loss_np(
     eps_high: float = 0.28,
     kl_beta: float = 0.015,
 ) -> float:
-    """Reference NumPy implementation of asymmetric Clip-Higher GRPO + non-negative KL + Dr.GRPO norm."""
+    """Reference NumPy implementation of asymmetric Clip-Higher GRPO + non-negative Schulman KL."""
     log_ratio = np.clip(cur_lp - old_lp, -20.0, 20.0)
     ratio = np.exp(log_ratio)
     clipped_ratio = np.clip(ratio, 1.0 - eps_low, 1.0 + eps_high)
@@ -104,9 +127,14 @@ def compute_grpo_token_loss_torch(
     eps_high: float = 0.28,
     kl_beta: float = 0.015,
 ) -> Any:
-    """PyTorch asymmetric Clip-Higher GRPO objective with Dr.GRPO group-level token normalization."""
+    """PyTorch asymmetric Clip-Higher objective normalized by `total_group_tokens` (or Dr.GRPO constant).
+
+    Supports both single-trajectory `[1, T]` (`adv_t` scalar) and micro-batched `[B, T]` (`adv_t` `[B, 1]`).
+    """
     import torch
 
+    if hasattr(adv_t, "ndim") and adv_t.ndim == 1 and tok_lp.ndim == 2 and adv_t.shape[0] == tok_lp.shape[0]:
+        adv_t = adv_t.unsqueeze(1)
     ratio = torch.exp(torch.clamp(tok_lp - old_lp, -20.0, 20.0))
     clipped_ratio = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
     surr = torch.minimum(ratio * adv_t, clipped_ratio * adv_t)

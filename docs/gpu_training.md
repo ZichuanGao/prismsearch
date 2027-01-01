@@ -1,82 +1,70 @@
-# Single-GPU Training Guide
+# AutoDL Single-GPU Training & Evaluation Playbook (≤ ¥200 / ¥500 Budget)
 
-This guide covers end-to-end LoRA-GRPO and self-evolution training on a single 24 GB–80 GB GPU (e.g., RTX 4090 or A100).
+This guide covers end-to-end multi-turn **LoRA-GRPO**, **White-Box Attribution Self-Evolution**, **Controlled Deadlock Unlock Ablations**, and **Sim-to-Real Live Web Transfer** on a single AutoDL GPU (`RTX 4090 24GB`, `vGPU-32GB`, `L20 48GB`, or `A800 80GB`).
 
-## 1. Sync Repository and Install Dependencies
+## 1. Recommended AutoDL Instance & Budget Estimate
+
+| AutoDL GPU Option | Approx. Price | Full `Qwen2.5-3B-Instruct` Suite (~18h) | Optional `7B` Scaling / Loss Ablation (~10h) | Total Spend |
+| :--- | :---: | :---: | :---: | :---: |
+| **vGPU-32GB** *(Recommended)* | ~¥2.5 / hr | ~¥45 | ~¥25 | **~¥70** |
+| **RTX 4090 (24GB)** | ~¥2.4 / hr | ~¥48 | — | **~¥48** |
+| **L20 (48GB)** | ~¥3.2 / hr | ~¥58 | ~¥32 | **~¥90** |
+
+> **Storage Note:** AutoDL's system disk (`/root`) is 30 GB while `/root/autodl-tmp` provides 50–200 GB NVMe storage. `scripts/autodl_setup.sh` automatically symlinks `checkpoints/`, `runs/`, and `HF_HOME` onto `/root/autodl-tmp` and sets `HF_ENDPOINT=https://hf-mirror.com`.
+
+## 2. One-Command Environment & Hybrid Snapshot Setup
+
+Sync the repository to your AutoDL instance and run:
 
 ```bash
 rsync -avz --exclude='data/raw' --exclude='*.so' --exclude='*.psidx' \
-  ./prismsearch/ <user>@<gpu-host>:~/prismsearch/
+  ~/prismsearch/ root@<autodl-host>:/root/autodl-tmp/prismsearch/
 
-cd ~/prismsearch
-uv sync --extra gpu
-make check
+cd /root/autodl-tmp/prismsearch
+bash scripts/autodl_setup.sh
 ```
 
-If downloading Hugging Face weights from mainland China, set:
+This script:
+1. Installs Python 3.10 + PyTorch + `vllm` via `uv` and compiles the native C++17 `AVX2+FMA+OpenMP` engine (`make check`).
+2. Encodes all 168,728 passages with `intfloat/multilingual-e5-small` (384d, ~60s on GPU) into `data/processed/corpus_emb_e5_small.npy`.
+3. Builds the `PRISM003` binary snapshot (`data/processed/corpus.psidx`, ~0.8s cold-load).
+
+## 3. Turnkey Full Experiment Suite (with Online vLLM LoRA Hot-Sync)
+
+`scripts/run_autodl_experiments.sh` launches a co-resident `vLLM` server (`VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`), dynamically hot-reloads updated PEFT LoRA weights into `vLLM` after every `optimizer.step()` (`5–8x` faster rollouts than HuggingFace `generate()`), and evaluates every stage across **HotpotQA (`test_qa`)**, **2WikiMultiHopQA (`ood_2wiki_qa`)**, **Stratified 2/3/4-hop MuSiQue (`ood_musique_qa`)**, and **Chinese Temporal/Category Filter (`zh_ood_qa`)**:
 
 ```bash
-export HF_ENDPOINT=https://hf-mirror.com
+# Run the complete 8-row main table + 3-way deadlock unlock ablation + Markdown summary
+bash scripts/run_autodl_experiments.sh
+
+# Or run a specific stage (resumable across spot preemptions):
+STAGE=baselines bash scripts/run_autodl_experiments.sh
+STAGE=warmup_sft bash scripts/run_autodl_experiments.sh
+STAGE=grpo_2act bash scripts/run_autodl_experiments.sh
+STAGE=grpo_3act bash scripts/run_autodl_experiments.sh
+STAGE=evolve bash scripts/run_autodl_experiments.sh
 ```
 
-## 2. Precompute Bilingual Dense Embeddings and Snapshot
-
-Encoding 155,002 passages with `intfloat/multilingual-e5-small` (384d, FP16, batch size 256) takes roughly 60 seconds on an RTX 4090 and consumes ~56.8 MB in quantized `uint8` form inside the C++ engine.
+## 4. Additional Algorithm Ablations (DAPO vs. Dr.GRPO & Sim-to-Real Web Transfer)
 
 ```bash
-prismsearch embed-corpus \
-  --model intfloat/multilingual-e5-small \
-  --out-npy data/processed/corpus_emb_e5_small.npy \
-  --batch-size 256
+# Ablation A: Unbiased constant-denominator Dr.GRPO vs. DAPO token-level normalization
+.venv/bin/prismsearch train-grpo \
+  --config configs/grpo_3act_hybrid.yaml \
+  --loss-norm dr_grpo \
+  --output-dir checkpoints/grpo_3act_drgrpo \
+  --rollout-api-base http://127.0.0.1:8009/v1
 
-prismsearch build-index \
-  --config configs/env.yaml \
-  --embeddings-npy data/processed/corpus_emb_e5_small.npy
-```
-
-Update `engine.embeddings_npy` in your YAML config (or pass a copy of `configs/grpo_3act.yaml`) to point to `data/processed/corpus_emb_e5_small.npy`.
-
-## 3. Multi-Turn LoRA-GRPO (Resumable & Validated)
-
-Token log-probabilities use fused `-F.cross_entropy` rather than full-vocabulary `log_softmax`, saving ~1.8 GB of activation VRAM on `Qwen2.5` (`V = 152,064`). Checkpoints write `trainer_state.json` and `optimizer.pt` atomically so interrupted spot-GPU runs automatically resume from the last completed step when `resume: true` (the default in `configs/grpo_*.yaml`), while periodic `eval_every` validation saves the highest-EM adapter to `<output_dir>/best_lora`.
-
-```bash
-# 2-action Search-R1 style baseline (lambda_ev = 0.0)
-prismsearch train-grpo --config configs/grpo_2act_baseline.yaml
-
-# 3-action PrismSearch (bm25/hybrid/filter + read + grounded citations)
-prismsearch train-grpo --config configs/grpo_3act.yaml
-```
-
-Training metrics are flushed step-by-step to `<output_dir>/train_metrics.jsonl` along with `<output_dir>/run_manifest.json`.
-
-The manifest omits credential fields such as `rollout_api_key`. URLs and custom policy state are represented by stable digests for resume checks. A successful resume rewrites the active manifest with these protections. Older runs that have not been resumed may still contain sensitive values. Review those files before sharing them.
-
-## 4. Attribution-Driven Self-Evolution and Masked RFT
-
-```bash
-# Pass@8 stratification -> E1..E5 attribution -> self-unlock -> hint-stripped RFT -> active curriculum
-prismsearch evolve --config configs/self_evolution.yaml
-```
-
-For each deadlocked question, the pipeline selects the most frequent failure cause, then the most frequent nonempty hint recorded for that cause. Ties use lexical order so reordering the rollouts cannot change the choice. A missing hint stays empty. With no recorded cause, the report shows `UNKNOWN` and supplies no hint.
-
-Resume a second GRPO round on the exported active curriculum starting from `checkpoints/self_evolution/rft_lora`:
-
-```bash
+# Ablation B: Sim-to-Real zero-shot transfer to live Web Search (Serper or Tavily) + C++ ReadDoc
+export SERPER_API_KEY="your_serper_key"
 python3 -c '
-from prismsearch.config import GRPOTrainConfig, load_yaml_config
-from prismsearch.rlvr.grpo import run_grpo_training
-
-cfg = load_yaml_config(
-    "configs/grpo_3act.yaml",
-    GRPOTrainConfig,
-    overrides={
-        "init_lora": "checkpoints/self_evolution/rft_lora",
-        "train_qa": "checkpoints/self_evolution/active_curriculum.jsonl",
-        "output_dir": "checkpoints/grpo_round2",
-    },
-)
-run_grpo_training(cfg)
+from prismsearch.config import EngineConfig
+from prismsearch.eval.pilot import run_api_pilot
+cfg = EngineConfig(server_url="serper://google", summary_sents=1, summary_words=22)
+run_api_pilot(cfg, qa_path="data/processed/ood_musique_qa.jsonl", out_dir="runs/sim2real_web", num_questions=50)
 '
 ```
+
+## 5. Run Manifest Privacy & Resume Guarantees
+
+`run_manifest.json` omits credential fields such as `rollout_api_key` and represents URLs and custom policy closures via SHA-256 identity digests so interrupted runs safely verify configuration parity before resuming.

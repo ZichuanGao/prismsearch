@@ -17,6 +17,7 @@ from prismsearch.env.client import SearchEnvClient, SearchResponseDTO
 from prismsearch.rlvr.protocol import (
     SYSTEM_PROMPT_2ACT_BASELINE,
     SYSTEM_PROMPT_3ACT,
+    append_final_turn_notice,
     can_execute_action,
     format_read_obs,
     format_rollout_question,
@@ -295,7 +296,7 @@ def run_multi_turn_rollout(
             for h in sr.hits:
                 observed.add(h.doc_id)
             rec.steps.append(build_search_step_record(act.query, mode, flt, sr, qvec))
-            messages.append({"role": "user", "content": obs_text})
+            messages.append({"role": "user", "content": append_final_turn_notice(obs_text, turn, max_turns)})
 
         elif act.kind == "read":
             read_doc_ids.append(act.doc_id)
@@ -314,7 +315,7 @@ def run_multi_turn_rollout(
                     "returned_snippets": [rr.content] if rr.found else [],
                 }
             )
-            messages.append({"role": "user", "content": obs_text})
+            messages.append({"role": "user", "content": append_final_turn_notice(obs_text, turn, max_turns)})
 
     if not finished:
         rec.format_valid = False

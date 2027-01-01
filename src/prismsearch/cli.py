@@ -1,4 +1,4 @@
-"""Command-line interface (`prismsearch`) for indexing, serving, benchmarking, and training."""
+"""Command-line interface (`prismsearch`) for indexing, serving, benchmarking, and RLVR training."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from prismsearch.config import (
     EngineConfig,
     GRPOTrainConfig,
     SelfEvolutionConfig,
+    WarmupSFTConfig,
     load_yaml_config,
     resolve_path,
 )
@@ -23,6 +24,10 @@ def _build_parser() -> argparse.ArgumentParser:
         description="PrismSearch: C++17 search environment, verifiable multi-hop RLVR, and self-evolution",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_dat = sub.add_parser("prepare-data", help="Build deduplicated corpus and train/dev/test/OOD QA splits")
+    p_dat.add_argument("--max-train", type=int, default=12000)
+    p_dat.add_argument("--seed", type=int, default=42)
 
     p_idx = sub.add_parser("build-index", help="Build index and write binary .psidx snapshot")
     p_idx.add_argument("--config", default="configs/env.yaml")
@@ -50,23 +55,42 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument(
         "--out-dir",
         default=None,
-        help="Output directory (defaults to runs/eval_2act_baseline or runs/eval_3act by mode)",
+        help="Output directory (defaults to runs/eval_<mode>)",
     )
     p_ev.add_argument("--num-questions", type=int, default=100)
-    p_ev.add_argument("--max-turns", type=int, default=5)
+    p_ev.add_argument("--max-turns", type=int, default=6)
     p_ev.add_argument("--temperature", type=float, default=0.2)
-    p_ev.add_argument("--concurrency", type=int, default=4, help="Concurrent evaluation worker threads")
+    p_ev.add_argument("--concurrency", type=int, default=8, help="Concurrent evaluation worker threads")
+    p_ev.add_argument(
+        "--eval-mode",
+        choices=("3act", "2act", "single-rag", "direct-cot"),
+        default=None,
+        help="Evaluation protocol (3act, 2act, single-rag, direct-cot)",
+    )
     p_ev.add_argument("--baseline-2act", action="store_true")
     p_ev.add_argument("--overwrite", action="store_true", help="Discard existing checkpoints in --out-dir")
+
+    p_wm = sub.add_parser("warmup-sft", help="Run rejection-sampled Masked SFT baseline / cold-start")
+    p_wm.add_argument("--config", default="configs/warmup_sft.yaml")
+    p_wm.add_argument("--candidate-queries", type=int, default=None)
+    p_wm.add_argument("--output-dir", default=None)
+    p_wm.add_argument("--rollout-api-base", default=None)
 
     p_tr = sub.add_parser("train-grpo", help="Train a LoRA policy with multi-turn GRPO")
     p_tr.add_argument("--config", default="configs/grpo_3act.yaml")
     p_tr.add_argument("--max-samples", type=int, default=None)
     p_tr.add_argument("--output-dir", default=None)
+    p_tr.add_argument("--init-lora", default=None)
+    p_tr.add_argument("--train-qa", default=None)
+    p_tr.add_argument("--loss-norm", choices=("dapo_token", "dr_grpo"), default=None)
+    p_tr.add_argument("--rollout-api-base", default=None)
 
     p_se = sub.add_parser("evolve", help="Run trajectory-attributed self-evolution and masked RFT")
     p_se.add_argument("--config", default="configs/self_evolution.yaml")
     p_se.add_argument("--max-samples", type=int, default=None)
+    p_se.add_argument("--base-lora", default=None)
+    p_se.add_argument("--output-dir", default=None)
+    p_se.add_argument("--rollout-api-base", default=None)
 
     return parser
 
@@ -74,7 +98,12 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> None:
     args = _build_parser().parse_args(argv)
 
-    if args.command == "build-index":
+    if args.command == "prepare-data":
+        from prismsearch.data.hotpotqa import prepare_hotpotqa_dataset
+
+        prepare_hotpotqa_dataset(max_train=args.max_train, seed=args.seed)
+
+    elif args.command == "build-index":
         from prismsearch.env.client import InProcessClient
 
         overrides = {"embeddings_npy": args.embeddings_npy} if args.embeddings_npy else None
@@ -113,10 +142,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         run_rollout_benchmark(cfg, out_report_path=args.out)
 
     elif args.command == "eval":
-        from prismsearch.eval.pilot import run_api_pilot
+        from prismsearch.eval.pilot import EvalMode, run_api_pilot
 
         cfg = load_yaml_config(args.config, EngineConfig)
-        out_dir = args.out_dir or ("runs/eval_2act_baseline" if args.baseline_2act else "runs/eval_3act")
+        eff_mode: EvalMode = args.eval_mode or ("2act" if args.baseline_2act else "3act")
+        default_dirs = {
+            "3act": "runs/eval_3act",
+            "2act": "runs/eval_2act_baseline",
+            "single-rag": "runs/eval_single_rag",
+            "direct-cot": "runs/eval_direct_cot",
+        }
+        out_dir = args.out_dir or default_dirs[eff_mode]
         run_api_pilot(
             engine_cfg=cfg,
             qa_path=args.qa,
@@ -124,10 +160,25 @@ def main(argv: Sequence[str] | None = None) -> None:
             num_questions=args.num_questions,
             max_turns=args.max_turns,
             temperature=args.temperature,
-            two_action_baseline=args.baseline_2act,
+            two_action_baseline=(eff_mode == "2act"),
+            eval_mode=eff_mode,
             concurrency=args.concurrency,
             overwrite=args.overwrite,
         )
+
+    elif args.command == "warmup-sft":
+        from prismsearch.rlvr.warmup import run_warmup_sft
+
+        wm_cfg = load_yaml_config(
+            args.config,
+            WarmupSFTConfig,
+            overrides={
+                "candidate_queries": args.candidate_queries,
+                "output_dir": args.output_dir,
+                "rollout_api_base": args.rollout_api_base,
+            },
+        )
+        run_warmup_sft(wm_cfg)
 
     elif args.command == "train-grpo":
         from prismsearch.rlvr.grpo import run_grpo_training
@@ -135,7 +186,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         train_cfg = load_yaml_config(
             args.config,
             GRPOTrainConfig,
-            overrides={"max_samples": args.max_samples, "output_dir": args.output_dir},
+            overrides={
+                "max_samples": args.max_samples,
+                "output_dir": args.output_dir,
+                "init_lora": args.init_lora,
+                "train_qa": args.train_qa,
+                "loss_norm": args.loss_norm,
+                "rollout_api_base": args.rollout_api_base,
+            },
         )
         run_grpo_training(train_cfg)
 
@@ -145,7 +203,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         evo_cfg = load_yaml_config(
             args.config,
             SelfEvolutionConfig,
-            overrides={"max_samples": args.max_samples},
+            overrides={
+                "max_samples": args.max_samples,
+                "base_lora": args.base_lora,
+                "output_dir": args.output_dir,
+                "rollout_api_base": args.rollout_api_base,
+            },
         )
         run_self_evolution(evo_cfg)
 

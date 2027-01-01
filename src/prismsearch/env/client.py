@@ -475,7 +475,12 @@ class HttpClient(SearchEnvClient):
 
 
 def build_env_client(cfg: EngineConfig, auto_save_snapshot: bool = False) -> SearchEnvClient:
-    """Create HttpClient when server_url is set, otherwise InProcessClient."""
+    """Create LiveWebSearchClient, HttpClient, or zero-overhead InProcessClient from EngineConfig."""
+    if cfg.server_url.startswith(("serper://", "tavily://")):
+        from prismsearch.env.web_client import LiveWebSearchClient
+
+        logger.info("Using Sim-to-Real LiveWebSearchClient (%s)", cfg.server_url)
+        return LiveWebSearchClient(cfg.server_url)
     if cfg.server_url:
         logger.info("Using remote PrismSearch server at %s", cfg.server_url)
         return HttpClient(cfg.server_url)

@@ -227,3 +227,20 @@ def format_read_obs(read_rsp: Any) -> str:
         return f"<tool_response>\n{inner}\n</tool_response>"
     inner = f'<obs doc_id="{read_rsp.doc_id}">\nTitle: {read_rsp.title}\n{read_rsp.content}\n</obs>'
     return f"<tool_response>\n{inner}\n</tool_response>"
+
+
+FINAL_TURN_NOTICE = (
+    "\n[System Notice: Final turn remaining. Do not invoke <search> or <read>; "
+    'synthesize the observed evidence and output <think>...</think><answer cite="...">...</answer> now.]'
+)
+
+
+def append_final_turn_notice(obs_text: str, turn_idx: int, max_turns: int) -> str:
+    """Append a soft synthesis reminder to the penultimate <tool_response> before the turn limit."""
+    if max_turns < 2 or turn_idx + 2 != max_turns:
+        return obs_text
+    closing = "</tool_response>"
+    if obs_text.endswith(closing):
+        body = obs_text[: -len(closing)].rstrip()
+        return f"{body}{FINAL_TURN_NOTICE}\n{closing}"
+    return f"{obs_text}{FINAL_TURN_NOTICE}"

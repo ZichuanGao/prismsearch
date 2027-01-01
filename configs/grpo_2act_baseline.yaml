@@ -1,5 +1,5 @@
 seed: 42
-model: Qwen/Qwen3-4B
+model: Qwen/Qwen2.5-3B-Instruct
 attn_implementation: auto
 init_lora: ""
 train_qa: data/processed/train_qa.jsonl
@@ -8,7 +8,7 @@ output_dir: checkpoints/grpo_2act_baseline
 group_size: 8
 rollout_batch_prompts: 2
 grad_accum_prompts: 8
-max_turns: 4
+max_turns: 6
 max_samples: 1600
 epochs: 1
 ppo_epochs: 2
@@ -18,7 +18,7 @@ lora_r: 32
 lr: 1.0e-5
 kl_beta: 0.015
 temperature: 0.7
-max_new_tokens: 640
+max_new_tokens: 512
 max_seq_len: 4096
 save_every: 25
 eval_every: 25
@@ -30,12 +30,12 @@ engine:
   snapshot_path: data/processed/corpus.psidx
   embeddings_npy: ""
   top_k: 5
-  summary_sents: 2
-  summary_words: 45
+  summary_sents: 1
+  summary_words: 22
   enable_summary: true
 reward:
   lambda_ev: 0.0
   lambda_cost: 0.20
-  free_turns: 3
+  free_turns: 4
   obs_char_budget: 2400
   jaccard_dup_thresh: 0.85

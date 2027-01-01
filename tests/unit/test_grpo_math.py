@@ -10,6 +10,7 @@ from prismsearch.rlvr.objectives import (
     TrainerState,
     compute_group_advantages_np,
     compute_grpo_clipped_loss_np,
+    compute_grpo_loss_denominator,
 )
 
 
@@ -87,3 +88,21 @@ def test_trainer_state_atomic_roundtrip(tmp_path: Path) -> None:
     st.save(state_file)
     loaded = TrainerState.load(state_file)
     assert loaded == st
+
+
+def test_dr_grpo_unbiased_advantage_and_constant_denominator() -> None:
+    rewards_easy = np.array([1.0, 1.0, 1.0, 0.8], dtype=np.float32)
+    rewards_hard = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    adv_easy, ok_e = compute_group_advantages_np(rewards_easy, normalize_std=False)
+    adv_hard, ok_h = compute_group_advantages_np(rewards_hard, normalize_std=False)
+    assert ok_e and ok_h
+    # Dr.GRPO preserves true reward margin without inflating near-saturated low-std groups
+    assert float(adv_hard[0] - adv_hard[1]) == 1.0
+    assert abs(float(adv_easy[0] - adv_easy[3]) - 0.2) < 1e-6
+
+    denom_dr = compute_grpo_loss_denominator(180.0, loss_norm="dr_grpo", group_size=8, max_tokens_budget=1024)
+    denom_dapo = compute_grpo_loss_denominator(
+        180.0, loss_norm="dapo_token", group_size=8, max_tokens_budget=1024
+    )
+    assert denom_dr == 8192.0
+    assert denom_dapo == 180.0
