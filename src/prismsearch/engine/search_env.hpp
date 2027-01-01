@@ -246,7 +246,7 @@ class SearchEngine {
     write_pod(ivf_nlist_);
     write_pod(ivf_nlist_eff_);
     write_pod(avgdl_);
-    uint8_t flags = (has_vectors_ ? 1 : 0) | (external_embeddings_ ? 2 : 0);
+    uint8_t flags = (has_vectors_ ? 1 : 0) | (external_embeddings_ ? 2 : 0) | 4;
     write_pod(flags);
     write_pod(stats_);
 
@@ -424,9 +424,10 @@ class SearchEngine {
     if (!ifs || stored_crc != crc) {
       throw std::runtime_error("Snapshot CRC32 checksum mismatch: " + path);
     }
-    if (v2) {
-      // Legacy postings combined two title copies and the body. Recover their
-      // original fields from the stored documents, not from saturated counts.
+    const bool unicode_folded = !v2 && ((flags & 4) != 0);
+    if (v2 || !unicode_folded) {
+      // Legacy v2 or pre-Unicode-folding snapshots rebuild lexical postings and
+      // default hash vectors from stored documents while preserving external embeddings.
       inverted_.clear();
       if (!external_embeddings_) {
         BuildIndex(has_vectors_);
