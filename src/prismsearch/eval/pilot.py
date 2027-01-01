@@ -16,6 +16,7 @@ from prismsearch.utils.logging import get_logger
 from prismsearch.utils.repro import (
     append_jsonl_atomic,
     load_completed_qids,
+    manifest_fields,
     seed_everything,
     verify_or_write_run_manifest,
 )
@@ -261,4 +262,4 @@ def _build_policy_fingerprint(policy: Any) -> dict[str, Any]:
                     custom[f"closure.{name}"] = conv
         if custom:
             fp["attrs"] = custom
-    return fp
+    return manifest_fields(fp)

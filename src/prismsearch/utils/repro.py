@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
 import random
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,6 +57,59 @@ def get_git_commit(repo_dir: Path | None = None) -> str:
         return "untracked"
 
 
+_CREDENTIAL_FIELDS = (
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "secretkey",
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "authorization",
+    "bearer",
+    "cookie",
+    "credential",
+    "credentials",
+    "headers",
+    "auth",
+)
+
+
+def _manifest_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return manifest_fields(value)
+    if isinstance(value, (list, tuple)):
+        return [_manifest_value(item) for item in value]
+    # URLs can carry credentials in userinfo, path, query or fragment.
+    if isinstance(value, str) and ("://" in value or value.startswith("//")):
+        return _identity_digest(value)
+    return value
+
+
+def _identity_digest(value: Any) -> str:
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def manifest_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """Project configuration and resume identity through the same non-mutating filter."""
+    safe: dict[str, Any] = {}
+    for key, value in fields.items():
+        normalized = re.sub("[^a-z0-9]", "", str(key).lower())
+        if normalized.endswith(_CREDENTIAL_FIELDS):
+            continue
+        clean = _manifest_value(value)
+        # Arbitrary policy state (including closures) has no public configuration schema.
+        # Keep a single deterministic identity for comparisons, including legacy manifests.
+        if key == "attrs" and isinstance(clean, dict):
+            if not clean:
+                continue
+            clean = _identity_digest(clean)
+        safe[key] = clean
+    return safe
+
+
 def write_run_manifest(
     output_dir: str | Path,
     config_dict: dict[str, Any],
@@ -82,10 +137,10 @@ def write_run_manifest(
         "platform": platform.platform(),
         "cpu_count": os.cpu_count(),
         "gpu": gpu_name,
-        "config": config_dict,
+        "config": manifest_fields(config_dict),
     }
     if fingerprint is not None:
-        manifest["fingerprint"] = fingerprint
+        manifest["fingerprint"] = manifest_fields(fingerprint)
     manifest_file = out_path / "run_manifest.json"
     manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return manifest_file
@@ -104,7 +159,8 @@ def verify_or_write_run_manifest(
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     manifest_file = out_path / "run_manifest.json"
-    eff_fp = json.loads(json.dumps(fingerprint if fingerprint is not None else config_dict))
+    safe_fp = manifest_fields(fingerprint if fingerprint is not None else config_dict)
+    eff_fp = json.loads(json.dumps(safe_fp))
 
     existing_ckpts = [out_path / name for name in checkpoint_files if (out_path / name).exists()]
     if overwrite:
@@ -122,7 +178,7 @@ def verify_or_write_run_manifest(
         except json.JSONDecodeError as exc:
             raise ValueError(f"Corrupted run_manifest.json in '{out_path}'; refusing to resume.") from exc
         prev_fp = prev.get("fingerprint", prev.get("config"))
-        if prev_fp != eff_fp:
+        if not isinstance(prev_fp, dict) or manifest_fields(prev_fp) != eff_fp:
             raise ValueError(
                 f"Output directory '{out_path}' contains checkpoints from an incompatible run "
                 "(mode, policy/model, dataset, or engine settings differ). "
