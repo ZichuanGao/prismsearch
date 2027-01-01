@@ -208,7 +208,7 @@ static void TestSnapshotRoundTripAndCrc() {
   }
   std::remove(snap.c_str());
   assert(caught);
-  std::cout << "  ok | binary_snapshot_v3_crc32\n";
+  std::cout << "  ok | binary_snapshot_crc32\n";
 }
 
 static void TestRankFeaturesAndReplay() {

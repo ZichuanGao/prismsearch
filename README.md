@@ -23,12 +23,12 @@ PrismSearch pairs a standalone C++17 retrieval engine with a multi-turn Reinforc
 Multi-turn search RLVR runs into three practical bottlenecks when built on typical Python RAG tooling:
 
 1. **Rollout environment latency.** Pure-Python BM25 retrievers run at ~5 QPS on 30k passages, turning environment I/O into the dominant cost of `G = 8` group rollouts. PrismSearch embeds an in-process C++17 engine with adaptive posting compression, SIMD `uint8` vector scoring (`AVX2+FMA` on x86-64, `NEON` on ARM64), columnar filter metadata, zero-allocation `string_view` sentence scoring, and OpenMP batch search. The previous version reached **1,748.0 QPS** on 155,002 passages across 2 vCPUs.
-2. **Context explosion and black-box failures.** Returning raw passages across 4–5 search turns inflates prompt length and obscures where a trajectory broke. PrismSearch compresses snippets at the engine layer (**-50.7%** characters in the previous version), gives the policy an explicit `<read>` zoom-in action, and runs offline 5-stage funnel attribution (`E1`–`E5`) on failed training trajectories.
+2. **Context explosion and black-box failures.** Returning raw passages across 4–5 search turns inflates prompt length and obscures where a trajectory broke. PrismSearch compresses snippets at the engine layer (**50.7%** fewer bytes in the historical benchmark), gives the policy an explicit `<read>` zoom-in action, and runs offline 5-stage funnel attribution (`E1`–`E5`) on failed training trajectories.
 3. **Zero-variance GRPO deadlocks and reward hacking.** When all `G` rollouts fail on a hard multi-hop question, group advantages collapse to zero. PrismSearch uses engine-level diagnostic hints (never containing the gold answer) to self-unlock trajectories with the same base model, strips prompts and rejects any `<think>` hint leakage before masked RFT SFT, and scores trajectories with a smooth-gated verifiable reward.
 
 ## Current retrieval implementation
 
-[Ranking and configuration guide (Chinese)](docs/search-ranking.md) covers field-aware BM25F, phrase rescoring, separate hash and dense weights, CJK snippet windows and rank diagnostics. The engine writes v3 snapshots and rebuilds field statistics in memory when loading v2. All performance figures in this README describe the previous engine.
+[Ranking and configuration guide (Chinese)](docs/search-ranking.md) covers field-aware BM25F, phrase rescoring, separate hash and dense weights, CJK snippet windows and rank diagnostics. Snapshots store title and body statistics separately. When loading a legacy snapshot, the engine rebuilds those statistics in memory. The performance figures below predate field-aware scoring.
 
 ## Architecture
 
@@ -38,7 +38,7 @@ flowchart TB
         Codecs["Adaptive Posting Codecs\nD-gap LEB128 / SIMD-BP128 / 64-bit Bitmap\n+ Columnar Year/Category Postings"]
         Vec["Cross-Platform SIMD uint8 Vector Index\nAVX2+FMA / ARM NEON Algebraic-Folded Dot\n+ Selectivity Router (Pre-Filter vs IVF)"]
         Sum["Query-focused snippets\nIDF-weighted sentence selection\n+ UTF-8 Safe Boundary Truncation"]
-        Snap["CRC32 Binary Snapshot (.psidx v3)\nReads v2 snapshots"]
+        Snap["CRC32 Binary Snapshot (.psidx)\nReads legacy snapshots"]
         Exp["Offline 5-Stage Attribution (E1..E5)\nBridge-Entity E4 + Hybrid Replay"]
         Rank["BM25F over title and body<br/>Optional weighted RRF"]
         Rerank["Candidate rescoring<br/>Exact title, phrases and title coverage"]
@@ -83,9 +83,9 @@ When a training or evaluation trajectory ends with `EM < 1.0`, the engine replay
 | `E4_COMPRESS_LOSS` | Summarization | Returned in `top_k`, but search and read fragments still lack a checkable answer or bridge span | Call `<read doc_id="...">` with focused keywords |
 | `E5_REASON_HALLUCINATION` | Reasoning | Documents returned and no missing span detected, evidence sufficiency still needs checking | Re-verify entity relations against retrieved quotes |
 
-## Benchmarks
+## Historical retrieval benchmarks
 
-All numbers below were measured directly on a 2-vCPU cloud VM (Intel Xeon Gold 6148 @ 2.40 GHz, AVX2/FMA/BMI2, 3.6 GB RAM, Ubuntu 22.04, no GPU) over **155,002** deduplicated HotpotQA passages + Chinese temporal OOD passages. These numbers apply to v2 only.
+All numbers below were measured directly on a 2-vCPU cloud VM (Intel Xeon Gold 6148 @ 2.40 GHz, AVX2/FMA/BMI2, 3.6 GB RAM, Ubuntu 22.04, no GPU) over **155,002** deduplicated HotpotQA passages + Chinese temporal OOD passages. The measurements used single-field BM25 with the title repeated twice.
 
 ### Index Compression & Binary Snapshot Cold-Start (155,002 passages)
 
@@ -93,17 +93,17 @@ All numbers below were measured directly on a 2-vCPU cloud VM (Intel Xeon Gold 6
 | :--- | :--- | :--- |
 | Fresh index build | `8.20 s` | Ingest `0.42 s` + inverted, columnar filter, & IVF build `7.78 s` (268,578 vocab, 6.98M postings) |
 | Binary snapshot load (`.psidx`, 129.76 MB) | **`0.64 s`** | **12.7x** faster cold start; compile-time `constexpr` CRC32 verified |
-| Posting compression | **`2.73x`** | `26.63 MB -> 9.75 MB` (`107,836` D-gap, `10,748` SIMD-BP128, `10` Bitmap) |
+| Posting ID compression | **`2.73x`** | `26.63 MB -> 9.75 MB` (`107,836` D-gap, `10,748` SIMD-BP128, `10` Bitmap) |
 | Vector quantization (128d) | **`-75.0%`** | `75.68 MB (FP32) -> 18.92 MB (uint8)` |
 
-### Query Latency & Rollout Throughput (512 HotpotQA validation queries, 155k corpus)
+### Query Latency & Batch Search Throughput (512 HotpotQA validation queries, 155k corpus)
 
 | Workload | P50 | P99 | Throughput | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| Single BM25 + Summary | `1.24 ms` | `3.01 ms` | — | Any-support Hit@5: `93.2%`, context **-50.7%** chars |
+| Single BM25 + Summary | `1.24 ms` | `3.01 ms` | — | Any-support Hit@5: `93.2%`, **50.7%** fewer snippet bytes than full text |
 | Single Hybrid + Summary | `3.46 ms` | `5.54 ms` | — | Any-support Hit@5: `86.3%` (default hash projection; see note below) |
-| OpenMP Batch-256 (BM25 + Summary) | — | — | **`1,748.0 QPS`** | `146.4 ms` wall time for 256 concurrent rollouts (2 vCPUs) |
-| OpenMP Batch-256 (Hybrid + Summary) | — | — | **`563.9 QPS`** | `454.0 ms` wall time for 256 concurrent rollouts (2 vCPUs) |
+| OpenMP Batch-256 (BM25 + Summary) | — | — | **`1,748.0 QPS`** | `146.4 ms` wall time for a batch of 256 searches (2 vCPUs) |
+| OpenMP Batch-256 (Hybrid + Summary) | — | — | **`563.9 QPS`** | `454.0 ms` wall time for a batch of 256 searches (2 vCPUs) |
 
 ### Head-to-Head vs Python `rank-bm25` (same 30,000 HotpotQA passages, 64 queries)
 
@@ -136,7 +136,7 @@ make snapshot
 # Start FastAPI server (/health, /stats, /metrics, /metrics/prometheus, /search, /batch_search, /read, /explain)
 make serve
 
-# Reproduce all benchmark tables above
+# Benchmark the current engine on the configured corpus
 make bench
 ```
 
@@ -169,7 +169,7 @@ with build_env_client(cfg) as client:  # InProcessClient if server_url == "", el
 
 ## Configuration & Testing
 
-All YAML configs under `configs/` are validated against strict Pydantic v2 schemas (`extra="forbid"`), rejecting misspelled keys at startup:
+All YAML configs under `configs/` are validated against strict Pydantic schemas (`extra="forbid"`), rejecting misspelled keys at startup:
 
 - `configs/env.yaml` — Corpus, `.psidx` snapshot, embedding, and summarization defaults
 - `configs/grpo_3act.yaml` — 3-action PrismSearch LoRA-GRPO training setup (with periodic `dev_qa` validation and checkpoint resume)
@@ -194,7 +194,7 @@ prismsearch/
 ├── src/prismsearch/
 │   ├── py.typed                # PEP 561 static typing marker
 │   ├── cli.py                  # Unified `prismsearch` CLI
-│   ├── config.py               # Generic Pydantic v2 configuration loader & schemas
+│   ├── config.py               # Generic Pydantic configuration loader & schemas
 │   ├── engine/                 # Clean-room C++17 engine (0 warnings under -Werror)
 │   │   ├── _core.pyi           # Complete static type stubs for C++ pybind11 bindings
 │   │   ├── tokenizer.hpp       # Zero-alloc EN+CJK string_view tokenizer, UTF-8 prefix, constexpr CRC32
@@ -203,7 +203,7 @@ prismsearch/
 │   │   ├── ranking.hpp         # Title and phrase scoring, weighted RRF and rank details
 │   │   ├── summarizer.hpp      # Query-focused CJK and English snippets
 │   │   ├── explain.hpp         # Offline 5-stage failure attribution (E1..E5)
-│   │   ├── search_env.hpp      # Columnar filter metadata, scoped OpenMP batching & .psidx v3 I/O
+│   │   ├── search_env.hpp      # Columnar filter metadata, scoped OpenMP batching & .psidx I/O
 │   │   └── bindings.cpp        # GIL-releasing pybind11 module (`prismsearch.engine._core`)
 │   ├── env/                    # SearchEnvClient (InProcess / Http) & FastAPI server (/metrics/prometheus)
 │   ├── data/                   # HotpotQA + Chinese OOD dataset builder & bilingual embedder
@@ -219,7 +219,7 @@ prismsearch/
 
 ## Implementation Status & Roadmap
 
-- [x] Cross-platform C++17 engine (`D-gap` / `SIMD-BP128` / `Bitmap`, `AVX2+FMA` & `ARM NEON` `uint8` Filtered ANN, columnar filter postings, query-focused snippets, CRC32 `.psidx` v3 snapshots, `-Wall -Wextra -Werror` clean)
+- [x] Cross-platform C++17 engine (`D-gap` / `SIMD-BP128` / `Bitmap`, `AVX2+FMA` & `ARM NEON` `uint8` Filtered ANN, columnar filter postings, query-focused snippets, CRC32 `.psidx` snapshots, `-Wall -Wextra -Werror` clean)
 - [x] Native `pip install -e .` compilation (`setup.py`), PEP 561 stubs (`_core.pyi`), and zero-error `mypy src tests` static typing across 38 files
 - [x] Offline 5-stage attribution (`E1`–`E5` including Hop-1 bridge-entity truncation & hybrid replay)
 - [x] Strict 3-action & 2-action XML protocol, smooth-gated verifiable reward, and dual anti-leakage RFT filter

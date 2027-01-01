@@ -23,12 +23,12 @@ PrismSearch 将独立自包含的 C++17 检索引擎与多轮可验证奖励强�
 基于常规 Python RAG 工具链搭建多轮 Search Agent RLVR 通常面临三个瓶颈：
 
 1. **Rollout 环境吞吐受限。** 纯 Python BM25 在 3 万文档上约 5 QPS，导致 `G = 8` 组采样中环境检索成为主要耗时。PrismSearch 内置进程内 C++17 引擎，结合三路自适应倒排压缩、跨平台 SIMD `uint8` 向量打分（x86-64 `AVX2+FMA` / ARM64 `NEON`）、列式过滤倒排索引、`string_view` 命中窗口摘要与 OpenMP 批检索，旧版在 2 vCPU 上对 155,002 篇文档达到 **1,748.0 QPS**。
-2. **多轮上下文膨胀与黑盒失败。** 4–5 轮交互直接拼接原文会快速撑爆上下文并掩盖真实失败原因。PrismSearch 在引擎层执行查询偏向抽取式摘要（旧版上下文字符数 **-50.7%**），为策略提供显式 `<read>` 聚焦精读动作，并对失败训练轨迹运行离线 5 阶段白盒归因（`E1`–`E5`）。
+2. **多轮上下文膨胀与黑盒失败。** 4–5 轮交互直接拼接原文会快速撑爆上下文并掩盖真实失败原因。PrismSearch 在引擎层执行查询偏向抽取式摘要（历史基准中摘要比正文少 **50.7%** 的字节），为策略提供显式 `<read>` 聚焦精读动作，并对失败训练轨迹运行离线 5 阶段白盒归因（`E1`–`E5`）。
 3. **GRPO 零方差死锁与奖励作弊。** 当困难多跳题的 `G` 条采样全错时，组内优势归零、策略无法获得有效梯度。PrismSearch 通过不含标准答案的引擎级现场诊断提示引导同基座模型自解锁，在入 RFT SFT 前执行 User 提示剥离与 `<think>` 口头泄漏正则拒收，并以平滑门控确定性复合奖励消除引用堆砌、参数记忆捷径和重复检索等刷分行为。
 
 ## 当前检索实现
 
-[检索链路与参数说明](docs/search-ranking.md) 介绍分字段 BM25F、短语重排、哈希与外部向量的独立权重、中文命中窗口和排名解释。当前引擎写入 v3 快照，加载 v2 时会在内存中重建字段索引。本文中的性能数字均来自旧版引擎。
+[检索链路与参数说明](docs/search-ranking.md) 介绍分字段 BM25F、短语重排、哈希与外部向量的独立权重、中文命中窗口和排名解释。快照分别保存标题和正文的统计信息。加载旧格式快照时，引擎会在内存中重建字段索引。文中性能数据采集于引入分字段打分之前。
 
 ## 系统架构
 
@@ -38,7 +38,7 @@ flowchart TB
         Codecs["自适应倒排压缩\nD-gap LEB128 / SIMD-BP128 / 64-bit Bitmap\n+ 列式年份/类别过滤倒排表"]
         Vec["跨平台 SIMD uint8 向量引擎\nAVX2+FMA / ARM NEON 代数折叠点积\n+ 选择率自适应路由 (Pre-Filter vs IVF)"]
         Sum["查询偏向抽取式摘要器\n按查询词权重选句\n+ UTF-8 边界安全截断"]
-        Snap["CRC32 二进制快照 (.psidx v3)\n兼容 v2 读取"]
+        Snap["CRC32 二进制快照 (.psidx)\n兼容旧格式快照"]
         Exp["离线 5 阶段归因 (E1..E5)\n含 Hop-1 桥接实体 E4 + Hybrid 回放"]
         Rank["标题与正文 BM25F 召回<br/>可选加权 RRF 融合"]
         Rerank["候选重排<br/>完整标题、短语与标题词覆盖率"]
@@ -83,9 +83,9 @@ flowchart TB
 | `E4_COMPRESS_LOSS` | 摘要层 | 已进入 `top_k`，但搜索与精读片段合起来仍缺答案或桥接实体 | 对该 `doc_id` 调用 `<read>` 聚焦精读 |
 | `E5_REASON_HALLUCINATION` | 推理层 | 文档已返回，规则未检测出片段缺失，仍需人工核验证据是否充分 | 对照检索原文重新核验实体关系 |
 
-## 实测基准
+## 历史检索基准
 
-以下数据均实测于 2 vCPU 云主机（Intel Xeon Gold 6148 @ 2.40 GHz，支持 AVX2/FMA/BMI2，3.6 GB RAM，Ubuntu 22.04，无 GPU），语料为 **155,002** 篇去重 HotpotQA 文档 + 中文时效过滤 OOD 文档。此处保留 v2 历史数据。
+以下数据均实测于 2 vCPU 云主机（Intel Xeon Gold 6148 @ 2.40 GHz，支持 AVX2/FMA/BMI2，3.6 GB RAM，Ubuntu 22.04，无 GPU），语料为 **155,002** 篇去重 HotpotQA 文档 + 中文时效过滤 OOD 文档。当时使用单字段 BM25，将标题拼接两次后与正文一同打分。
 
 ### 索引压缩与二进制快照冷启动（155,002 篇文档）
 
@@ -93,17 +93,17 @@ flowchart TB
 | :--- | :--- | :--- |
 | 全量新建索引 | `8.20 s` | 读取 `0.42 s` + 倒排压缩、列式过滤表与 IVF 建库 `7.78 s`（词表 268,578，倒排 698 万条） |
 | 二进制快照冷加载（`.psidx`, 129.76 MB） | **`0.64 s`** | 冷启动提速 **12.7x**，含编译期 `constexpr` CRC32 校验 |
-| 倒排压缩比 | **`2.73x`** | `26.63 MB -> 9.75 MB`（`107,836` D-gap、`10,748` SIMD-BP128、`10` Bitmap） |
+| 倒排文档编号压缩比 | **`2.73x`** | `26.63 MB -> 9.75 MB`（`107,836` D-gap、`10,748` SIMD-BP128、`10` Bitmap） |
 | 向量标量量化（128 维） | **`-75.0%`** | `75.68 MB (FP32) -> 18.92 MB (uint8)` |
 
 ### 查询延迟与批处理吞吐（512 条 HotpotQA 验证集查询，155k 全量语料）
 
 | 负载类型 | P50 延迟 | P99 延迟 | 吞吐（QPS） | 备注 |
 | :--- | :---: | :---: | :---: | :--- |
-| 单查 BM25 + 摘要 | `1.24 ms` | `3.01 ms` | — | Any-support Hit@5: `93.2%`，上下文压缩 **-50.7%** |
+| 单查 BM25 + 摘要 | `1.24 ms` | `3.01 ms` | — | Any-support Hit@5: `93.2%`，摘要相对正文减少 **50.7%** 的字节 |
 | 单查 Hybrid + 摘要 | `3.46 ms` | `5.54 ms` | — | Any-support Hit@5: `86.3%`（默认无卡哈希向量，见下注） |
-| OpenMP Batch-256（BM25 + 摘要） | — | — | **`1,748.0 QPS`** | 2 vCPU 并发 256 条 Rollout 总耗时 `146.4 ms` |
-| OpenMP Batch-256（Hybrid + 摘要） | — | — | **`563.9 QPS`** | 2 vCPU 并发 256 条 Rollout 总耗时 `454.0 ms` |
+| OpenMP Batch-256（BM25 + 摘要） | — | — | **`1,748.0 QPS`** | 2 vCPU 批量检索 256 条查询总耗时 `146.4 ms` |
+| OpenMP Batch-256（Hybrid + 摘要） | — | — | **`563.9 QPS`** | 2 vCPU 批量检索 256 条查询总耗时 `454.0 ms` |
 
 ### 同语料对比 Python `rank-bm25`（相同 30,000 篇文档，64 条查询）
 
@@ -136,7 +136,7 @@ make snapshot
 # 启动 FastAPI 服务（/health /stats /metrics /metrics/prometheus /search /batch_search /read /explain）
 make serve
 
-# 完整复现上方基准测试表
+# 在配置的语料上测试当前引擎
 make bench
 ```
 
@@ -169,7 +169,7 @@ with build_env_client(cfg) as client:  # server_url 为空走 InProcessClient，
 
 ## 配置规范与测试体系
 
-`configs/` 下全部配置文件由 Pydantic v2 强类型校验（`extra="forbid"`），拼写错误在启动阶段即直接拦截：
+`configs/` 下全部配置文件由 Pydantic 强类型校验（`extra="forbid"`），拼写错误在启动阶段即直接拦截：
 
 - `configs/env.yaml` — 语料路径、`.psidx` 快照、向量与摘要默认参数
 - `configs/grpo_3act.yaml` — 3-Action PrismSearch LoRA-GRPO 训练配置（含 `dev_qa` 周期评测与 `trainer_state.json` 断点续训）
@@ -194,7 +194,7 @@ prismsearch/
 ├── src/prismsearch/
 │   ├── py.typed                # PEP 561 静态类型包标记
 │   ├── cli.py                  # 统一 `prismsearch` CLI 入口
-│   ├── config.py               # 泛型 Pydantic v2 配置加载器与 Schema
+│   ├── config.py               # 泛型 Pydantic 配置加载器与 Schema
 │   ├── engine/                 # 独立 C++17 检索与归因内核（-Werror 零告警）
 │   │   ├── _core.pyi           # C++ pybind11 扩展完整静态类型存根
 │   │   ├── tokenizer.hpp       # 零分配中英双语 string_view 分词、UTF-8 截断与编译期 CRC32
@@ -203,7 +203,7 @@ prismsearch/
 │   │   ├── ranking.hpp         # 标题匹配、短语重排、加权 RRF 与排名明细
 │   │   ├── summarizer.hpp      # 根据命中位置截取中英文摘要
 │   │   ├── explain.hpp         # 离线 5 阶段失败归因器（E1..E5）
-│   │   ├── search_env.hpp      # 列式过滤元数据、指令级隔离 OpenMP 批处理与 .psidx v3 快照
+│   │   ├── search_env.hpp      # 列式过滤元数据、指令级隔离 OpenMP 批处理与 .psidx 快照
 │   │   └── bindings.cpp        # 释放 GIL 的 pybind11 扩展（`prismsearch.engine._core`）
 │   ├── env/                    # SearchEnvClient（InProcess / Http）与 FastAPI 沙盒（/metrics/prometheus）
 │   ├── data/                   # HotpotQA + 中文 OOD 构建脚本与双语向量编码器
@@ -219,7 +219,7 @@ prismsearch/
 
 ## 当前进展与路线图
 
-- [x] 跨平台 C++17 引擎（三路自适应倒排编码、`AVX2+FMA` 与 `ARM NEON` `uint8` 过滤向量检索、列式过滤倒排表、命中窗口摘要、编译期 CRC32 `.psidx` v3 快照、`-Wall -Wextra -Werror` 零告警）
+- [x] 跨平台 C++17 引擎（三路自适应倒排编码、`AVX2+FMA` 与 `ARM NEON` `uint8` 过滤向量检索、列式过滤倒排表、命中窗口摘要、编译期 CRC32 `.psidx` 快照、`-Wall -Wextra -Werror` 零告警）
 - [x] `pip install -e .` 原生编译集成（`setup.py`）、PEP 561 类型存根（`_core.pyi`）及全仓 38 个文件 `mypy` 零错误门禁
 - [x] 离线 5 阶段归因（`E1`–`E5`，含 Hop-1 桥接实体截断检测与 Hybrid 回放）
 - [x] 3-Action / 2-Action XML 协议、平滑门控可验证奖励与双重防泄漏 RFT 清洗
