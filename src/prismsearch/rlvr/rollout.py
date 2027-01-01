@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 
 from prismsearch.config import RewardConfig
-from prismsearch.env.client import SearchEnvClient
+from prismsearch.env.client import SearchEnvClient, SearchResponseDTO
 from prismsearch.rlvr.protocol import (
     OFFLINE_HINT_MARKER,
     SYSTEM_PROMPT_2ACT_BASELINE,
@@ -258,20 +258,7 @@ def run_multi_turn_rollout(
             rec.obs_total_chars += len(obs_text)
             for h in sr.hits:
                 observed.add(h.doc_id)
-            rec.steps.append(
-                {
-                    "action": "search",
-                    "query": act.query,
-                    "mode": mode,
-                    "filter": flt,
-                    "doc_id": "",
-                    "latency_us": sr.latency_us,
-                    "route_used": sr.route_used,
-                    "returned_doc_ids": [h.doc_id for h in sr.hits],
-                    "returned_snippets": [h.snippet for h in sr.hits],
-                    "query_vec": qvec,
-                }
-            )
+            rec.steps.append(build_search_step_record(act.query, mode, flt, sr, qvec))
             messages.append({"role": "user", "content": obs_text})
 
         elif act.kind == "read":
@@ -308,3 +295,41 @@ def run_multi_turn_rollout(
         two_action_baseline=two_action_baseline,
         reward_cfg=reward_cfg,
     )
+
+
+def build_search_step_record(
+    query: str,
+    mode: str,
+    filter_expr: str,
+    rsp: SearchResponseDTO,
+    query_vec: list[float],
+) -> dict[str, Any]:
+    """Build a trajectory search step preserving query plan and per-hit ranking diagnostics."""
+    return {
+        "action": "search",
+        "query": query,
+        "mode": mode,
+        "filter": filter_expr,
+        "doc_id": "",
+        "latency_us": rsp.latency_us,
+        "route_used": rsp.route_used,
+        "candidates_scored": rsp.candidates_scored,
+        "query_features": dict(rsp.query_features),
+        "returned_doc_ids": [h.doc_id for h in rsp.hits],
+        "returned_snippets": [h.snippet for h in rsp.hits],
+        "returned_scores": [h.score for h in rsp.hits],
+        "returned_rank_features": [dict(h.rank_features) for h in rsp.hits],
+        "query_vec": query_vec,
+    }
+
+
+def compact_steps_for_log(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Serialize trajectory steps for JSONL checkpoints without embedding raw float vectors."""
+    out: list[dict[str, Any]] = []
+    for st in steps:
+        row = {k: v for k, v in st.items() if k != "query_vec"}
+        qvec = st.get("query_vec")
+        if isinstance(qvec, list) and qvec:
+            row["query_vec_dim"] = len(qvec)
+        out.append(row)
+    return out

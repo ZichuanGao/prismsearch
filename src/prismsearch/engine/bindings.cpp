@@ -21,11 +21,26 @@ PYBIND11_MODULE(_core, m) {
       .def_readonly("snippet_chars", &SearchHit::snippet_chars)
       .def_readonly("rank_features", &SearchHit::rank_features);
 
+  py::class_<QueryDiagnostics>(m, "QueryDiagnostics")
+      .def_readonly("terms", &QueryDiagnostics::terms)
+      .def_readonly("term_weights", &QueryDiagnostics::term_weights)
+      .def_readonly("phrase", &QueryDiagnostics::phrase)
+      .def_readonly("phrase_quoted", &QueryDiagnostics::phrase_quoted)
+      .def_readonly("filter_active", &QueryDiagnostics::filter_active)
+      .def_readonly("filter_min_year", &QueryDiagnostics::filter_min_year)
+      .def_readonly("filter_max_year", &QueryDiagnostics::filter_max_year)
+      .def_readonly("filter_category", &QueryDiagnostics::filter_category)
+      .def_readonly("candidate_window", &QueryDiagnostics::candidate_window)
+      .def_readonly("lexical_candidates", &QueryDiagnostics::lexical_candidates)
+      .def_readonly("vector_candidates", &QueryDiagnostics::vector_candidates)
+      .def_readonly("fused_candidates", &QueryDiagnostics::fused_candidates);
+
   py::class_<SearchResponse>(m, "SearchResponse")
       .def_readonly("hits", &SearchResponse::hits)
       .def_readonly("latency_us", &SearchResponse::latency_us)
       .def_readonly("route_used", &SearchResponse::route_used)
-      .def_readonly("candidates_scored", &SearchResponse::candidates_scored);
+      .def_readonly("candidates_scored", &SearchResponse::candidates_scored)
+      .def_readonly("query_features", &SearchResponse::query_features);
 
   py::class_<ReadResponse>(m, "ReadResponse")
       .def_readonly("found", &ReadResponse::found)
