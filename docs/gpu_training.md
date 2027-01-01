@@ -50,6 +50,8 @@ prismsearch train-grpo --config configs/grpo_3act.yaml
 
 Training metrics are flushed step-by-step to `<output_dir>/train_metrics.jsonl` along with `<output_dir>/run_manifest.json`.
 
+The manifest omits credential fields such as `rollout_api_key`. URLs and custom policy state are represented by stable digests for resume checks. A successful resume rewrites the active manifest with these protections. Older runs that have not been resumed may still contain sensitive values. Review those files before sharing them.
+
 ## 4. Attribution-Driven Self-Evolution and Masked RFT
 
 ```bash
