@@ -85,11 +85,37 @@ def _parse_attrs(attr_str: str) -> dict[str, str] | None:
     return out
 
 
+_OPEN_ACTION_RE = re.compile(r"<(search|read|answer)(?=\s|>)", re.IGNORECASE)
+
+
+def restore_stopped_action_tag(text: str, finish_reason: str | None = None) -> str:
+    """Re-attach a closing action tag stripped by OpenAI/vLLM `stop` sequences without matching `<think>` prose."""
+    if finish_reason == "length":
+        return text
+    think_m = THINK_RE.search(text)
+    scan_start = think_m.end() if think_m is not None else 0
+    region = text[scan_start:]
+    for close_tag in ("</search>", "</read>", "</answer>"):
+        if close_tag in region:
+            return text
+    matches = list(_OPEN_ACTION_RE.finditer(region))
+    if not matches:
+        return text
+    tag_name = matches[-1].group(1).lower()
+    return f"{text}</{tag_name}>"
+
+
 def truncate_at_earliest_action_tag(text: str) -> str:
-    """Truncate generated output at the earliest closing action tag."""
+    """Truncate generated output at the earliest closing action tag after `</think>`."""
+    think_m = THINK_RE.search(text)
+    scan_start = 0
+    if think_m is not None:
+        prefix = text[: think_m.start()]
+        if not any(tag in prefix for tag in ("</search>", "</read>", "</answer>")):
+            scan_start = think_m.end()
     best_end: int | None = None
     for tag in ("</search>", "</read>", "</answer>"):
-        pos = text.find(tag)
+        pos = text.find(tag, scan_start)
         if pos != -1:
             end = pos + len(tag)
             if best_end is None or end < best_end:
@@ -112,14 +138,23 @@ class ParsedAction:
 
 
 def parse_agent_turn(text: str) -> ParsedAction:
-    """Parse and validate a single assistant turn."""
+    """Parse and validate a single assistant turn, isolating `<think>` prose from action tags."""
     think_matches = list(THINK_RE.finditer(text))
     think_m = think_matches[0] if think_matches else None
     think = think_m.group(1).strip() if think_m else ""
 
-    searches = list(SEARCH_RE.finditer(text))
-    reads = list(READ_RE.finditer(text))
-    answers = list(ANSWER_RE.finditer(text))
+    # If a valid <think> block appears first, scan action tags strictly after </think>
+    # so literal mentions like "my previous <search>" inside <think> never hijack regex spans.
+    pre_think = text[: think_m.start()] if think_m is not None else text
+    has_pre_action = bool(
+        SEARCH_RE.search(pre_think) or READ_RE.search(pre_think) or ANSWER_RE.search(pre_think)
+    )
+    scan_offset = think_m.end() if (think_m is not None and not has_pre_action) else 0
+    region = text[scan_offset:]
+
+    searches = list(SEARCH_RE.finditer(region))
+    reads = list(READ_RE.finditer(region))
+    answers = list(ANSWER_RE.finditer(region))
 
     total_actions = len(searches) + len(reads) + len(answers)
     if total_actions != 1:
@@ -131,8 +166,10 @@ def parse_agent_turn(text: str) -> ParsedAction:
         )
 
     act_m = answers[0] if answers else (searches[0] if searches else reads[0])
-    order_ok = bool(think_m is not None and think_m.end() <= act_m.start())
-    trailing_ok = text[act_m.end() :].strip() == ""
+    act_abs_start = scan_offset + act_m.start()
+    act_abs_end = scan_offset + act_m.end()
+    order_ok = bool(think_m is not None and not has_pre_action and think_m.end() <= act_abs_start)
+    trailing_ok = text[act_abs_end:].strip() == ""
 
     def _err(empty_msg: str) -> str:
         if not order_ok:

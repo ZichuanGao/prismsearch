@@ -24,3 +24,6 @@ runs/
 .env
 .DS_Store
 *.log
+
+configs/*_hybrid.yaml
+_workspace_storage/

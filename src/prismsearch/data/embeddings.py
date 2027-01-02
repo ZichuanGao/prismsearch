@@ -1,8 +1,9 @@
-"""Bilingual dense embedding generation and online query encoding."""
+"""Bilingual dense embedding generation and thread-safe online query encoding."""
 
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -14,7 +15,7 @@ logger = get_logger(__name__)
 
 
 class DenseQueryEncoder:
-    """Online query encoder matching precomputed corpus embeddings."""
+    """Thread-safe online query encoder matching precomputed corpus embeddings."""
 
     def __init__(self, model_name: str = "intfloat/multilingual-e5-small", device: str = "auto") -> None:
         import torch
@@ -25,23 +26,31 @@ class DenseQueryEncoder:
         self.model_name = model_name
         self.is_e5 = "e5" in model_name.lower()
         self.model = SentenceTransformer(model_name, device=device)
+        self._lock = threading.Lock()
 
     def encode(self, query: str) -> list[float]:
         text = f"query: {query}" if self.is_e5 else query
-        vec = self.model.encode(text, normalize_embeddings=True, convert_to_numpy=True)
+        with self._lock:
+            vec = self.model.encode(
+                text,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+                show_progress_bar=False,
+            )
         return vec.astype(np.float32).tolist()
 
     def encode_batch(self, queries: list[str], batch_size: int = 128) -> list[list[float]]:
         if not queries:
             return []
         texts = [f"query: {q}" if self.is_e5 else q for q in queries]
-        vecs = self.model.encode(
-            texts,
-            batch_size=batch_size,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-        )
+        with self._lock:
+            vecs = self.model.encode(
+                texts,
+                batch_size=batch_size,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+                show_progress_bar=False,
+            )
         return [v.astype(np.float32).tolist() for v in vecs]
 
 

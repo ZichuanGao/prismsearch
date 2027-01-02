@@ -101,10 +101,12 @@ class LiveWebSearchClient(SearchEnvClient):
                 return existing_id
             did = f"WEB{len(self._docs) + 1:04d}"
             self._url_to_id[key] = did
+            clean_title = re.sub(r"\s+", " ", title).strip() or url.strip()
+            clean_snip = re.sub(r"\s+", " ", snippet).strip()
             self._docs[did] = {
                 "url": url.strip(),
-                "title": title.strip() or url.strip(),
-                "snippet": snippet.strip(),
+                "title": clean_title,
+                "snippet": clean_snip,
                 "full_text": raw_content.strip(),
             }
             return did

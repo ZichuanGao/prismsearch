@@ -23,6 +23,7 @@ from prismsearch.rlvr.protocol import (
     format_rollout_question,
     format_search_obs,
     parse_agent_turn,
+    restore_stopped_action_tag,
     search_hit_prefix,
     truncate_at_earliest_action_tag,
 )
@@ -170,10 +171,9 @@ class OpenAICompatiblePolicy:
                     self.api_calls += 1
                     self.prompt_tokens += int(usage.get("prompt_tokens", 0))
                     self.completion_tokens += int(usage.get("completion_tokens", 0))
-                text = str(body["choices"][0]["message"]["content"])
-                for tag in ("search", "read", "answer"):
-                    if f"<{tag}" in text and f"</{tag}>" not in text:
-                        text += f"</{tag}>"
+                choice = body["choices"][0]
+                text = str(choice["message"]["content"] or "")
+                text = restore_stopped_action_tag(text, choice.get("finish_reason"))
                 return truncate_at_earliest_action_tag(text)
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                 last_err = exc

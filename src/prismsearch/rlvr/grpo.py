@@ -641,6 +641,25 @@ def run_grpo_training(cfg: GRPOTrainConfig) -> None:
                         accum_groups = []
                         t_accum_start = time.perf_counter()
 
+                if dev_qa and (cfg.eval_every <= 0 or state.total_steps % cfg.eval_every != 0):
+                    dev_em, dev_f1 = _evaluate_dev_subset(
+                        cfg,
+                        env_client,
+                        model,
+                        tokenizer,
+                        dev_qa,
+                        query_encoder,
+                        active_rollout_model=active_rollout_model,
+                    )
+                    if dev_em > state.best_dev_em:
+                        state.best_dev_em = dev_em
+                        best_dir = out_dir / "best_lora"
+                        model.save_pretrained(str(best_dir))
+                        tokenizer.save_pretrained(str(best_dir))
+                        logger.info(
+                            "Updated best_lora at epoch end (dev_em=%.3f, dev_f1=%.3f)", dev_em, dev_f1
+                        )
+
                 _save_ckpt(out_dir / f"checkpoint_epoch_{epoch}", epoch + 1, 0)
                 if not (out_dir / "best_lora").exists():
                     best_dir = out_dir / "best_lora"

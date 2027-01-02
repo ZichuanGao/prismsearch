@@ -37,15 +37,15 @@ test-all: test-cpp
 	pytest tests/unit tests/integration
 
 lint:
-	ruff check src tests setup.py
-	ruff format --check src tests setup.py
+	ruff check src tests scripts setup.py
+	ruff format --check src tests scripts setup.py
 
 typecheck:
-	mypy src tests
+	mypy src tests scripts
 
 fmt:
-	ruff check --fix src tests setup.py
-	ruff format src tests setup.py
+	ruff check --fix src tests scripts setup.py
+	ruff format src tests scripts setup.py
 
 check: lint typecheck test-cpp test-unit
 

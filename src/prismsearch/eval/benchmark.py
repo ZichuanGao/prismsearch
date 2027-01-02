@@ -61,25 +61,47 @@ def run_rollout_benchmark(
     bm25_hits, hyb_hits = 0, 0
     raw_chars, snip_chars = 0, 0
     for q, gset in zip(queries, gold_sets, strict=True):
-        r_b = loaded.search(q, "bm25", "", 5, 2, 45, True)
+        r_b = loaded.search(
+            q, "bm25", "", cfg.top_k, cfg.summary_sents, cfg.summary_words, cfg.enable_summary
+        )
         bm25_lats.append(r_b.latency_us / 1000.0)
         if any(h.doc_id in gset for h in r_b.hits):
             bm25_hits += 1
         for h in r_b.hits:
             raw_chars += h.raw_chars
             snip_chars += h.snippet_chars
-        r_h = loaded.search(q, "hybrid", "", 5, 2, 45, True)
+        r_h = loaded.search(
+            q, "hybrid", "", cfg.top_k, cfg.summary_sents, cfg.summary_words, cfg.enable_summary
+        )
         hyb_lats.append(r_h.latency_us / 1000.0)
         if any(h.doc_id in gset for h in r_h.hits):
             hyb_hits += 1
 
     q256 = queries[:256]
     t_b0 = time.perf_counter()
-    loaded.batch_search(q256, ["bm25"] * 256, [""] * 256, 5, 2, 45, True, 0)
+    loaded.batch_search(
+        q256,
+        ["bm25"] * 256,
+        [""] * 256,
+        cfg.top_k,
+        cfg.summary_sents,
+        cfg.summary_words,
+        cfg.enable_summary,
+        0,
+    )
     b256_bm25_ms = (time.perf_counter() - t_b0) * 1000.0
 
     t_h0 = time.perf_counter()
-    loaded.batch_search(q256, ["hybrid"] * 256, [""] * 256, 5, 2, 45, True, 0)
+    loaded.batch_search(
+        q256,
+        ["hybrid"] * 256,
+        [""] * 256,
+        cfg.top_k,
+        cfg.summary_sents,
+        cfg.summary_words,
+        cfg.enable_summary,
+        0,
+    )
     b256_hyb_ms = (time.perf_counter() - t_h0) * 1000.0
 
     del loaded
@@ -118,12 +140,21 @@ def run_rollout_benchmark(
     c_lats = []
     t_cq0 = time.perf_counter()
     for q in sub_qs:
-        r = env30.search(q, "bm25", "", 5, 2, 45, True)
+        r = env30.search(q, "bm25", "", cfg.top_k, cfg.summary_sents, cfg.summary_words, cfg.enable_summary)
         c_lats.append(r.latency_us / 1000.0)
     cpp_total_ms = (time.perf_counter() - t_cq0) * 1000.0
 
     t_cm0 = time.perf_counter()
-    env30.batch_search(sub_qs, ["bm25"] * len(sub_qs), [""] * len(sub_qs), 5, 2, 45, True, 0)
+    env30.batch_search(
+        sub_qs,
+        ["bm25"] * len(sub_qs),
+        [""] * len(sub_qs),
+        cfg.top_k,
+        cfg.summary_sents,
+        cfg.summary_words,
+        cfg.enable_summary,
+        0,
+    )
     cpp_batch_ms = (time.perf_counter() - t_cm0) * 1000.0
 
     cold_speedup = (t_ingest + t_build) / max(1e-6, t_load)
@@ -142,7 +173,7 @@ def run_rollout_benchmark(
         f"   Postings:      raw={st.raw_posting_bytes / 1048576:.2f} MB -> compressed={st.compressed_posting_bytes / 1048576:.2f} MB ({codec_ratio:.2f}x; dgap={st.count_dgap}, bp128={st.count_simdbp}, bitmap={st.count_bitmap})",
         f"   Vectors ({st.vector_dim}d): fp32={st.vector_uint8_bytes * 4 / 1048576:.2f} MB -> uint8={st.vector_uint8_bytes / 1048576:.2f} MB (-75.0%)",
         "",
-        "2. 512 HotpotQA Validation Queries (155k corpus)",
+        f"2. 512 HotpotQA Validation Queries ({st.doc_count:,} passages)",
         f"   BM25+Summary:   p50={np.percentile(bm25_lats, 50):.2f} ms | p99={np.percentile(bm25_lats, 99):.2f} ms | hop1_hit@5={100.0 * bm25_hits / len(queries):.1f}%",
         f"   Hybrid+Summary: p50={np.percentile(hyb_lats, 50):.2f} ms | p99={np.percentile(hyb_lats, 99):.2f} ms | hop1_hit@5={100.0 * hyb_hits / len(queries):.1f}%",
         f"   Summary compression: -{ctx_saved_pct:.1f}% chars",

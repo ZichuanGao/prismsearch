@@ -9,6 +9,7 @@ from prismsearch.rlvr.protocol import (
     format_read_obs,
     format_search_obs,
     parse_agent_turn,
+    restore_stopped_action_tag,
     truncate_at_earliest_action_tag,
 )
 from prismsearch.rlvr.rewards import (
@@ -33,5 +34,6 @@ __all__ = [
     "format_search_obs",
     "normalize_answer",
     "parse_agent_turn",
+    "restore_stopped_action_tag",
     "truncate_at_earliest_action_tag",
 ]

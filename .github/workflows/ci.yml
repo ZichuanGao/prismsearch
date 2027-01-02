@@ -15,9 +15,9 @@ jobs:
         run: uv sync --frozen --python 3.10
       - name: Lint, format, and static type check
         run: |
-          uv run --frozen ruff check src tests setup.py
-          uv run --frozen ruff format --check src tests setup.py
-          uv run --frozen mypy src tests
+          uv run --frozen ruff check src tests scripts setup.py
+          uv run --frozen ruff format --check src tests scripts setup.py
+          uv run --frozen mypy src tests scripts
       - name: Run C++17 unit tests
         run: make test-cpp
       - name: Run Python unit tests

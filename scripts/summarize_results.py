@@ -41,7 +41,9 @@ def main() -> None:
     if abl_file.exists():
         abl = json.loads(abl_file.read_text(encoding="utf-8"))
         print("\n## 2. Controlled Deadlock (`Pass@8 = 0`) Self-Unlock Ablation\n")
-        print("| Unlock Condition | Deadlocked N | Grounded Unlock@4 | Answer-Only EM@4 | CoT Leaks Rejected |")
+        print(
+            "| Unlock Condition | Deadlocked N | Grounded Unlock@4 | Answer-Only EM@4 | CoT Leaks Rejected |"
+        )
         print("| :--- | :---: | :---: | :---: | :---: |")
         for key in ("no_hint_retry", "generic_reflection_hint", "whitebox_e1_e5_hint"):
             c = abl.get("conditions", {}).get(key)
